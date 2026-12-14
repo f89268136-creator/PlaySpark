@@ -1,0 +1,17 @@
+http://app.localhost:8080 {
+	handle /api/* {
+		reverse_proxy api:8000
+	}
+	handle /openapi.json {
+		reverse_proxy api:8000
+	}
+	handle {
+		root * /srv
+		try_files {path} /index.html
+		file_server
+	}
+}
+
+http://games.localhost:8080 {
+	reverse_proxy runtime:8000
+}

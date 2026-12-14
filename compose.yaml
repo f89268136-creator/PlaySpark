@@ -1,0 +1,76 @@
+x-backend: &backend
+  build: ./backend
+  environment: &backend-environment
+    DATABASE_URL: postgresql+psycopg://playspark:${POSTGRES_PASSWORD:-local-development}@db/playspark
+    APP_ORIGIN: ${APP_ORIGIN:-http://app.localhost:8080}
+    RUNTIME_ORIGIN: ${RUNTIME_ORIGIN:-http://games.localhost:8080}
+    PREVIEW_SECRET: ${PREVIEW_SECRET:-development-local-preview-key}
+    OSS_REGION: ${OSS_REGION:-}
+    OSS_ENDPOINT: ${OSS_ENDPOINT:-}
+    OSS_BUCKET: ${OSS_BUCKET:-}
+x-worker-oss: &worker-oss
+  OSS_ACCESS_KEY_ID: ${OSS_WORKER_ACCESS_KEY_ID:-${OSS_ACCESS_KEY_ID:-}}
+  OSS_ACCESS_KEY_SECRET: ${OSS_WORKER_ACCESS_KEY_SECRET:-${OSS_ACCESS_KEY_SECRET:-}}
+  OSS_SECURITY_TOKEN: ${OSS_WORKER_SECURITY_TOKEN:-${OSS_SECURITY_TOKEN:-}}
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: playspark
+      POSTGRES_DB: playspark
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local-development}
+    volumes: [postgres:/var/lib/postgresql/data]
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U playspark -d playspark]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  initialize:
+    <<: *backend
+    environment:
+      <<: [*backend-environment, *worker-oss]
+    depends_on:
+      db:
+        condition: service_healthy
+    command: [sh, -c, "alembic upgrade head && python -m scripts.seed"]
+  api:
+    <<: *backend
+    environment:
+      <<: *backend-environment
+      OSS_ACCESS_KEY_ID: ${OSS_API_ACCESS_KEY_ID:-${OSS_ACCESS_KEY_ID:-}}
+      OSS_ACCESS_KEY_SECRET: ${OSS_API_ACCESS_KEY_SECRET:-${OSS_ACCESS_KEY_SECRET:-}}
+      OSS_SECURITY_TOKEN: ${OSS_API_SECURITY_TOKEN:-${OSS_SECURITY_TOKEN:-}}
+    depends_on:
+      initialize:
+        condition: service_completed_successfully
+    command: [uvicorn, app.api.main:app, --host, 0.0.0.0, --port, "8000", --no-access-log]
+  worker:
+    <<: *backend
+    environment:
+      <<: [*backend-environment, *worker-oss]
+      MODEL_BASE_URL: ${MODEL_BASE_URL:-}
+      MODEL_NAME: ${MODEL_NAME:-}
+      MODEL_API_KEY: ${MODEL_API_KEY:-}
+    depends_on:
+      initialize:
+        condition: service_completed_successfully
+    command: [python, -m, app.worker.main]
+  runtime:
+    <<: *backend
+    environment:
+      <<: *backend-environment
+      OSS_ACCESS_KEY_ID: ${OSS_RUNTIME_ACCESS_KEY_ID:-${OSS_ACCESS_KEY_ID:-}}
+      OSS_ACCESS_KEY_SECRET: ${OSS_RUNTIME_ACCESS_KEY_SECRET:-${OSS_ACCESS_KEY_SECRET:-}}
+      OSS_SECURITY_TOKEN: ${OSS_RUNTIME_SECURITY_TOKEN:-${OSS_SECURITY_TOKEN:-}}
+    depends_on:
+      initialize:
+        condition: service_completed_successfully
+    command: [uvicorn, app.runtime.main:app, --host, 0.0.0.0, --port, "8000", --no-access-log]
+  web:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.web
+    depends_on: [api, runtime]
+    ports: ["8080:8080"]
+volumes:
+  postgres:
