@@ -22,6 +22,7 @@ def project(tmp_path):
     class TestStorage:
         def __init__(self):
             self.objects = {}
+            self.reads = []
 
         def put(self, key, data, content_type):
             self.objects[key] = data
@@ -29,6 +30,7 @@ def project(tmp_path):
         def get(self, key):
             from app.storage.oss import ObjectMissing
 
+            self.reads.append(key)
             if key not in self.objects:
                 raise ObjectMissing(key)
             return self.objects[key]
@@ -148,3 +150,39 @@ def test_preview_then_public_play(project):
     assert game["versionId"] == str(version_id)
     assert runtime.get(urlsplit(game["entryUrl"]).path).content == b"Playable sample"
     assert runtime.get(f"/public/{game_id}/{version_id}/undeclared.js").status_code == 404
+
+
+def test_runtime_revalidates_public_assets_without_another_storage_read(project):
+    from app.db.models import GamePublication
+    from scripts.seed import seed
+
+    client, runtime, database, storage = project
+    seed(database, storage)
+    game = client.get("/api/v1/home/games").json()["items"][0]
+    game_id = UUID(game["gameId"])
+    play = client.get(f"/api/v1/play/games/{game_id}").json()
+    version_id = play["versionId"]
+    prefix = f"games/{game_id}/{version_id}/"
+    path = urlsplit(play["entryUrl"]).path
+    storage.reads.clear()
+
+    first = runtime.get(path)
+    assert first.status_code == 200
+    assert first.headers["cache-control"] == "no-cache"
+    stale = runtime.get(path, headers={"If-None-Match": '"previous-version"'})
+    assert stale.content == first.content
+    assert runtime.get(f"/public/{game_id}/{version_id}/game.js").status_code == 200
+    assert storage.reads.count(prefix + "manifest.json") == 1
+
+    storage.reads.clear()
+    tag = first.headers["etag"]
+    cached = runtime.get(path, headers={"If-None-Match": f'W/{tag}, "older"'})
+    assert cached.status_code == 304
+    assert cached.headers["etag"] == tag
+    assert cached.content == b""
+    assert storage.reads == []
+
+    with database.session.begin() as db:
+        db.delete(db.get(GamePublication, game_id))
+    assert runtime.get(path, headers={"If-None-Match": tag}).status_code == 404
+    assert storage.reads == []

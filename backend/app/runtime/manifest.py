@@ -23,7 +23,7 @@ class ManifestFile(BaseModel):
     path: str
     contentType: str
     byteSize: int = Field(ge=0, le=12_000_000)
-    sha256: str
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 class Manifest(BaseModel):
