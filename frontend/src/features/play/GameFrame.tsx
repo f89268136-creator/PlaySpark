@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useLayoutEffect, useRef } from 'react';
 
 export function GameFrame({ src, title, onResult }: {
   src: string; title: string; onResult: (outcome: 'succeeded' | 'failed') => void;
@@ -6,19 +6,22 @@ export function GameFrame({ src, title, onResult }: {
   const frame = useRef<HTMLIFrameElement>(null);
   const callback = useRef(onResult);
   callback.current = onResult;
-  useEffect(() => {
-    function receive(event: MessageEvent) {
-      if (event.source !== frame.current?.contentWindow || event.origin !== 'null') return;
-      if (event.data?.type === 'playspark:ready') {
-        window.clearTimeout(timeout);
-        callback.current('succeeded');
-      }
-      if (event.data?.type === 'playspark:failed') {
-        window.clearTimeout(timeout);
-        callback.current('failed');
-      }
+  useLayoutEffect(() => {
+    let status: 'loading' | 'succeeded' | 'failed' = 'loading';
+    function report(outcome: 'succeeded' | 'failed') {
+      if (status === 'failed' || status === outcome) return;
+      status = outcome;
+      window.clearTimeout(timeout);
+      callback.current(outcome);
     }
-    const timeout = window.setTimeout(() => callback.current('failed'), 12000);
+
+    function receive(event: MessageEvent) {
+      const source = frame.current?.contentWindow;
+      if (!source || event.source !== source || event.origin !== 'null') return;
+      if (event.data?.type === 'playspark:ready') report('succeeded');
+      if (event.data?.type === 'playspark:failed') report('failed');
+    }
+    const timeout = window.setTimeout(() => report('failed'), 12000);
     window.addEventListener('message', receive);
     return () => {
       window.removeEventListener('message', receive);

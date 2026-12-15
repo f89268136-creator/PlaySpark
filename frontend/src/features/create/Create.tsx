@@ -2,7 +2,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { api, json } from '../../api/client';
+import { api, ApiError, json } from '../../api/client';
 import type { ImageResult, JobAccepted, JobSnapshot, PreviewResult } from '../../api/client';
 import { GameFrame } from '../play/GameFrame';
 
@@ -28,10 +28,14 @@ export function Create() {
     queryFn: () => api<JobSnapshot>(`/create/jobs/${jobId}`),
     refetchInterval: (query) => {
       const status = query.state.data?.status;
-      return query.state.error || (status && status !== 'pending' && status !== 'running') ? false : 2000;
+      const error = query.state.error;
+      if (status && status !== 'pending' && status !== 'running') return false;
+      if (!error) return 2000;
+      if (error instanceof ApiError && error.status < 500 && error.status !== 429 && error.status !== 408) return false;
+      return 4000;
     },
   });
-  const active = job.data?.status === 'pending' || job.data?.status === 'running';
+  const active = (!!jobId && job.isPending) || job.data?.status === 'pending' || job.data?.status === 'running';
 
   async function upload(files: FileList | null) {
     if (!files?.length) return;
@@ -117,7 +121,12 @@ export function Create() {
       <section className="panel job-panel">
         <h2>生成进度</h2>
         {!jobId && <p>提交创意后，生成步骤会显示在这里。</p>}
-        {job.isError && <p className="error" role="alert">{job.error.message}</p>}
+        {job.isError && <div className="job-error" role="alert">
+          <p className="error">{job.error.message}</p>
+          {job.error instanceof ApiError && job.error.status === 401
+            ? <Link to="/login" state={{ next: `/create?jobId=${jobId}` }}>重新登录</Link>
+            : <button className="quiet" disabled={job.isFetching} onClick={() => job.refetch()}>重试读取进度</button>}
+        </div>}
         {job.data && <>
           <p role="status">{stages[job.data.currentStage] ?? job.data.currentStage}</p>
           <ol className="timeline">{job.data.events.map((event) => <li key={event.seq}>

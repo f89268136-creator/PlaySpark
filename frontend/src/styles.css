@@ -42,6 +42,13 @@ h1 { font-size: clamp(2rem, 5vw, 4rem); line-height: 1.1; letter-spacing: -.04em
 .hero-art b { color: var(--accent); }
 .library { padding-top: 36px; }
 h2 { font-size: 1.25rem; margin-bottom: 14px; }
+.library-heading { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 14px; }
+.library-heading h2 { margin: 0; }
+.game-search { width: min(100%, 310px); }
+.tag-filters { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 18px; }
+.tag-filters button { border-radius: 7px; padding: 5px 12px; border: 1px solid var(--line); background: var(--surface); color: inherit; }
+.tag-filters button[aria-pressed="true"] { color: #202518; border-color: var(--accent); background: var(--accent); }
+.filter-summary { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 14px; color: var(--quiet); }
 .game-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px; }
 .game-card, .panel { border-radius: 12px; border: 1px solid var(--line); background: var(--surface); }
 .game-card { overflow: hidden; }
@@ -75,6 +82,7 @@ textarea { resize: vertical; }
 .timeline span { font-weight: 700; }
 .preview { margin-top: 22px; }
 .actions { gap: 10px; flex-wrap: wrap; }
+.job-error a { color: var(--accent); }
 @media (max-width: 780px) {
   .masthead-inner, .page { width: calc(100% - 32px); }
   .hero { flex-direction: column; }
