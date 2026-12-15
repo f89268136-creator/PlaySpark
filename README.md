@@ -23,6 +23,21 @@ docker compose up --build
 | `OSS_API_*`、`OSS_WORKER_*`、`OSS_RUNTIME_*` | 分角色授权的凭证。API 写入上传素材，Worker 读取素材并读写生成包，资源网关只读生成包。 |
 | `MODEL_BASE_URL`、`MODEL_NAME`、`MODEL_API_KEY` | Worker 使用的模型 API 基础地址（例如带 `/v1` 路径）、模型名和密钥。 |
 
+## 本地游玩预览
+
+此模式使用临时 SQLite 数据库和内存对象存储，提供两款已发布的示例游戏，可快速验证首页和游客游玩。
+
+```powershell
+cd frontend
+npm ci
+npm run build
+cd ../backend
+uv sync
+uv run python -m scripts.preview
+```
+
+打开 [本地预览](http://127.0.0.1:4173)。按 Ctrl+C 停止预览，临时数据随之清理。
+
 ## 验证
 
 ```sh
