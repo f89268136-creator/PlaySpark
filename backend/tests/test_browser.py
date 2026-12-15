@@ -16,14 +16,17 @@ from fastapi.staticfiles import StaticFiles
 from PIL import Image
 from playwright.sync_api import expect, sync_playwright
 import pytest
+from sqlalchemy import select
 from sqlalchemy.engine import make_url
 from sqlalchemy.schema import CreateSchema, DropSchema
 import uvicorn
 
+from app.agents.bundle import build
 from app.agents.inspect import inspect
 from app.api.main import create_app
 from app.core.config import Settings
-from app.db.models import Base
+from app.db.events import finish_job
+from app.db.models import Base, GameVersion, GenerationJob
 from app.db.session import Database
 from app.runtime.main import create_runtime
 from app.storage.oss import ObjectMissing
@@ -43,6 +46,36 @@ class StorageFixture:
         if key not in self.objects:
             raise ObjectMissing(key)
         return self.objects[key]
+
+
+@pytest.mark.skipif(not os.getenv("INSPECTION_BROWSER_EXECUTABLE"), reason="Configure an installed Chromium browser")
+def test_inspection_skips_unknown_key_and_waits_for_initial_render():
+    from types import SimpleNamespace
+
+    script = """
+    const canvas = document.querySelector("canvas");
+    const context = canvas.getContext("2d");
+    requestAnimationFrame(() => {
+        context.fillStyle = "#101421";
+        context.fillRect(0, 0, 800, 500);
+    });
+    addEventListener("keydown", event => {
+        if (event.key === "Enter") {
+            context.fillStyle = "#87c046";
+            context.fillRect(0, 0, 800, 500);
+        }
+    });
+    """
+    candidate = build(SimpleNamespace(title="Inspection fixture", instructions="Press Enter"), script, {})
+    assert b"Press Enter" in candidate["opening.html"]
+    assert b"Press Enter" in candidate["play.html"]
+    sample = inspect(candidate, ["not_a_playwright_key", "Enter"], os.environ["INSPECTION_BROWSER_EXECUTABLE"])
+
+    assert sample.errors == []
+    assert sample.tested_keys == ["Enter"]
+    assert [Image.open(BytesIO(frame)).getpixel((50, 50))[:3] for frame in sample.images] == [
+        (16, 20, 33), (135, 192, 70),
+    ]
 
 
 @contextmanager
@@ -87,6 +120,11 @@ def test_creator_to_guest_browser_flow(tmp_path, request):
     Base.metadata.create_all(database.engine)
     storage = StorageFixture()
     seed(database, storage)
+    long_description = "驾驶飞船拾取星光，沿着轨道规划路线并绕开迎面而来的碎片。" * 14 + "这是完整简介的最后一句。"
+    with database.session.begin() as db:
+        orbit = db.scalar(select(GameVersion).where(GameVersion.title == "轨道拾星"))
+        orbit.description = long_description
+        orbit.tags = ["动作", "太空", "飞行", "收集", "探索"]
     with socket.socket() as website, socket.socket() as runtime:
         website.bind(("127.0.0.1", 0))
         runtime.bind(("127.0.0.1", 0))
@@ -106,6 +144,21 @@ def test_creator_to_guest_browser_flow(tmp_path, request):
             library = page.get_by_role("region", name="已发布游戏")
             search = page.get_by_role("searchbox", name="搜索游戏")
             expect(library.get_by_role("link")).to_have_count(2)
+            cards = library.locator(".game-card")
+            sizes = """cards => cards.map(card => {
+                const { width, height } = card.getBoundingClientRect();
+                return [width, height];
+            })"""
+            first, second = cards.evaluate_all(sizes)
+            assert all(abs(a - b) < 1 for a, b in zip(first, second, strict=True))
+            orbit_card = cards.filter(has=page.get_by_role("heading", name="轨道拾星"))
+            expect(orbit_card.locator("img")).to_be_visible()
+            expect(orbit_card.get_by_text("游念示例", exact=True)).to_be_visible()
+            expect(orbit_card.get_by_text("动作", exact=True)).to_be_visible()
+            expect(orbit_card.locator("time")).to_be_visible()
+            assert orbit_card.locator(".game-card-description").evaluate(
+                "description => description.scrollHeight > description.clientHeight"
+            )
             page.get_by_role("button", name="解谜", exact=True).click()
             expect(library.get_by_role("link")).to_have_count(1)
             expect(library.get_by_role("heading", name="回声接力")).to_be_visible()
@@ -117,13 +170,22 @@ def test_creator_to_guest_browser_flow(tmp_path, request):
             expect(library.get_by_role("link")).to_have_count(2)
             assert page.evaluate("document.documentElement.scrollWidth") == 390
             page.set_viewport_size({"width": 1280, "height": 720})
+            first, second = cards.evaluate_all(sizes)
+            assert all(abs(a - b) < 1 for a, b in zip(first, second, strict=True))
             page.get_by_role("link", name=re.compile("轨道拾星")).last.click()
             expect(page.get_by_role("heading", name="轨道拾星")).to_be_visible()
-            expect(page.frame_locator("iframe").locator("canvas")).to_be_visible()
+            expect(page.locator(".game-details")).to_contain_text(long_description)
+            expect(page.locator(".game-details").get_by_text("探索", exact=True)).to_be_visible()
+            game_frame = page.frame_locator("iframe")
+            expect(game_frame.get_by_role("heading", name="玩法提示")).to_be_visible()
+            expect(game_frame.get_by_text("方向键控制飞船", exact=False)).to_be_visible()
+            expect(game_frame.locator("canvas")).to_have_count(0)
+            game_frame.get_by_role("link", name="开始游戏", exact=True).click()
+            expect(game_frame.locator("canvas")).to_be_visible()
             expect(page.get_by_text("正在启动游戏…")).not_to_be_visible()
             expect(page.get_by_role("alert")).to_have_count(0)
 
-            page.get_by_role("link", name="创作游戏").first.click()
+            page.get_by_role("link", name="创意工坊").first.click()
             expect(page.get_by_role("heading", name="登录游念")).to_be_visible()
             page.get_by_role("link", name="还没有账号，去注册").click()
             email = f"demo{os.urandom(4).hex()}@example.com"
@@ -132,18 +194,46 @@ def test_creator_to_guest_browser_flow(tmp_path, request):
                 page.get_by_label("邮箱").fill(email)
                 page.get_by_label("密码").fill("local-testing-password")
                 page.get_by_role("button", name=action, exact=True).click()
-            expect(page.get_by_role("heading", name="创作游戏")).to_be_visible()
+            expect(page.get_by_role("heading", name="设置用户名")).to_be_visible()
+            page.get_by_label("用户名").fill("星空创作者")
+            page.get_by_role("button", name="保存用户名").click()
+            expect(page.get_by_role("heading", name="创意工坊")).to_be_visible()
+            library = page.get_by_role("region", name="我的作品")
+            expect(library.get_by_text("暂无作品")).to_be_visible()
 
             reference = BytesIO()
             Image.new("RGB", (24, 24), "#7655b2").save(reference, format="PNG")
-            page.get_by_label("参考图片").set_input_files(
-                {"name": "reference.png", "mimeType": "image/png", "buffer": reference.getvalue()}
+            pending_uploads = []
+
+            def release_uploads(route):
+                pending_uploads.append(route)
+                if len(pending_uploads) == 2:
+                    pending_uploads[1].fulfill(status=503, json={"message": "资源暂时无法上传"})
+                    pending_uploads[0].continue_()
+
+            page.route("**/api/v1/create/assets/images", release_uploads, times=2)
+            page.get_by_label("参考图片").set_input_files([
+                {"name": "reference.png", "mimeType": "image/png", "buffer": reference.getvalue()},
+                {"name": "second.png", "mimeType": "image/png", "buffer": reference.getvalue()},
+            ])
+            resources = page.get_by_role("region", name="已上传资源")
+            expect(resources.get_by_role("img", name="reference.png")).to_be_visible()
+            expect(resources.get_by_role("img", name="reference.png")).to_have_js_property("naturalWidth", 24)
+            expect(page.get_by_role("alert")).to_contain_text("second.png")
+            cover_image = BytesIO()
+            Image.new("RGB", (32, 20), "#de451c").save(cover_image, format="PNG")
+            page.get_by_label("封面图片").set_input_files(
+                {"name": "creator-cover.png", "mimeType": "image/png", "buffer": cover_image.getvalue()}
             )
-            expect(page.get_by_text("reference.png")).to_be_visible()
+            expect(resources.get_by_role("img", name="creator-cover.png")).to_be_visible()
+            expect(resources.get_by_role("img", name="creator-cover.png")).to_have_js_property("naturalWidth", 32)
             page.get_by_label("游戏创意").fill("A silent maze with no animation")
             page.get_by_role("button", name="开始生成").click()
             page.wait_for_url(re.compile("jobId="))
             job_id = UUID(parse_qs(urlsplit(page.url).query)["jobId"][0])
+            progress = page.get_by_role("region", name="生成进度")
+            expect(progress.get_by_role("status")).to_contain_text("排队中")
+            expect(progress.get_by_role("status")).to_contain_text("等待开始")
             task = None
             deadline = monotonic() + 5
             while task is None and monotonic() < deadline:
@@ -151,9 +241,23 @@ def test_creator_to_guest_browser_flow(tmp_path, request):
                 if task is None:
                     sleep(0.05)
             assert task and task[0] == job_id
+            page.get_by_role("link", name="发现", exact=True).click()
+            page.get_by_role("navigation", name="主导航").get_by_role("link", name="创意工坊").click()
+            expect(library.get_by_text("制作中")).to_be_visible()
+            library.get_by_role("link", name="A silent maze with no animation").click()
+            page.wait_for_url(re.compile(f"jobId={job_id}"))
+            expect(progress.get_by_role("status")).to_contain_text("制作中")
+            expect(progress.get_by_role("status")).to_contain_text("输入审核")
+            agent_records = progress.get_by_text("Agent 执行记录", exact=True)
+            expect(progress.get_by_text("任务已提交", exact=True)).to_be_hidden()
+            agent_records.click()
+            expect(progress.get_by_text("任务已提交", exact=True)).to_be_visible()
             with ThreadPoolExecutor(max_workers=1) as worker:
                 worker.submit(execute, database, storage, ModelStub(), partial(inspect, executable=executable), *task).result()
             expect(page.get_by_role("button", name="试玩", exact=True)).to_be_visible(timeout=15000)
+            expect(progress.get_by_role("status")).to_contain_text("已完成")
+            expect(progress.get_by_role("status")).to_contain_text("游戏包就绪")
+            expect(progress.get_by_text("游戏已就绪", exact=True)).to_be_visible()
             snapshots = "**/api/v1/create/jobs/" + str(job_id)
             page.route(snapshots, lambda route: route.fulfill(
                 status=503, json={"code": "SERVICE_UNAVAILABLE", "message": "暂时无法读取任务"},
@@ -161,15 +265,100 @@ def test_creator_to_guest_browser_flow(tmp_path, request):
             page.reload()
             expect(page.get_by_role("button", name="试玩", exact=True)).to_be_visible(timeout=12000)
             page.get_by_role("button", name="试玩", exact=True).click()
-            expect(page.frame_locator("iframe").locator("canvas")).to_be_visible()
-            page.get_by_role("button", name="发布", exact=True).click()
+            expect(game_frame.get_by_role("heading", name="玩法提示")).to_be_visible()
+            expect(game_frame.get_by_text("Press Enter", exact=True)).to_be_visible()
+            expect(game_frame.locator("canvas")).to_have_count(0)
+            game_frame.get_by_role("link", name="开始游戏", exact=True).click()
+            expect(game_frame.locator("canvas")).to_be_visible()
+            publish_button = page.get_by_role("button", name="发布", exact=True)
+            publish_button.scroll_into_view_if_needed()
+            publish_button.click()
+            expect(page.get_by_role("link", name="查看已发布游戏 ↗")).to_be_visible()
+            feed = page.request.get(f"{origin}/api/v1/home/games").json()["items"]
+            published = next(item for item in feed if item["title"] == "Neon Maze")
+            play = page.request.get(f"{origin}/api/v1/play/games/{published['gameId']}").json()
+            entry_url = play["entryUrl"]
+            assert entry_url.endswith("/opening.html")
+            for old_path in ("index.html", "start.html"):
+                legacy_entry = page.request.get(entry_url.rsplit("/", 1)[0] + f"/{old_path}", max_redirects=0)
+                assert legacy_entry.status == 307
+                assert legacy_entry.headers["location"] == "opening.html"
+            cover_response = page.request.get(published["coverUrl"])
+            with Image.open(BytesIO(cover_response.body())) as published_cover:
+                assert published_cover.getpixel((0, 0)) == (222, 69, 28)
+            expect(library.get_by_text("已发布")).to_be_visible()
+            published_url = page.get_by_role("link", name="查看已发布游戏 ↗").get_attribute("href")
+            page.get_by_role("button", name="下线游戏").click()
+            expect(library.get_by_text("已下线", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="试玩", exact=True)).to_be_visible()
+            guest = browser.new_page()
+            guest.goto(origin + published_url)
+            expect(guest.get_by_role("alert")).to_contain_text("游戏尚未发布或不存在")
+            page.get_by_role("button", name="重新发布").click()
+            expect(library.get_by_text("已发布")).to_be_visible()
+            page.get_by_role("button", name="退出").click()
+            expect(page.get_by_role("link", name="登录")).to_be_visible()
+            page.get_by_role("navigation", name="主导航").get_by_role("link", name="创意工坊").click()
+            page.get_by_label("邮箱").fill(email)
+            page.get_by_label("密码").fill("local-testing-password")
+            page.get_by_role("button", name="登录", exact=True).click()
+            expect(library.get_by_role("link", name="Neon Maze")).to_be_visible()
+            library.get_by_role("link", name="Neon Maze").click()
             expect(page.get_by_role("link", name="查看已发布游戏 ↗")).to_be_visible()
             page.get_by_role("button", name="退出").click()
             expect(page.get_by_role("link", name="登录")).to_be_visible()
             page.goto(origin)
             page.get_by_role("link", name=re.compile("Neon Maze")).last.click()
             expect(page.get_by_role("heading", name="Neon Maze")).to_be_visible()
-            expect(page.frame_locator("iframe").locator("canvas")).to_be_visible()
+            expect(game_frame.get_by_role("heading", name="玩法提示")).to_be_visible()
+            expect(game_frame.get_by_text("Press Enter", exact=True)).to_be_visible()
+            expect(game_frame.locator("canvas")).to_have_count(0)
+            game_frame.get_by_role("link", name="开始游戏", exact=True).click()
+            expect(game_frame.locator("canvas")).to_be_visible()
+            help_toggle = game_frame.get_by_text("玩法提示", exact=True)
+            expect(help_toggle).to_be_visible()
+            help_toggle.click()
+            expect(game_frame.get_by_text("Press Enter", exact=True)).to_be_visible()
             expect(page.get_by_text("正在启动游戏…")).not_to_be_visible()
             expect(page.get_by_role("alert")).to_have_count(0)
+            page.get_by_role("button", name="重新开始", exact=True).click()
+            expect(game_frame.get_by_role("heading", name="玩法提示")).to_be_visible()
+            expect(game_frame.locator("canvas")).to_have_count(0)
+            page.goto(f"{origin}/create")
+            page.get_by_label("邮箱").fill(email)
+            page.get_by_label("密码").fill("local-testing-password")
+            page.get_by_role("button", name="登录", exact=True).click()
+            page.set_viewport_size({"width": 390, "height": 844})
+            work = library.get_by_role("listitem").filter(has_text="Neon Maze")
+            delete_button = work.get_by_role("button", name="删除作品 Neon Maze")
+            expect(delete_button).to_be_visible()
+            work_link = work.get_by_role("link").bounding_box()
+            delete_box = delete_button.bounding_box()
+            assert work_link and delete_box and delete_box["x"] >= work_link["x"] + work_link["width"] - 1
+            assert page.evaluate("document.documentElement.scrollWidth") == 390
+            page.once("dialog", lambda dialog: dialog.dismiss())
+            delete_button.click()
+            expect(page).to_have_url(f"{origin}/create")
+            expect(library.get_by_role("link", name="Neon Maze")).to_be_visible()
+            page.once("dialog", lambda dialog: dialog.accept())
+            delete_button.click()
+            expect(library.get_by_text("暂无作品")).to_be_visible()
+            guest.reload()
+            expect(guest.get_by_role("alert")).to_contain_text("游戏尚未发布或不存在")
+            for status, stage, code, message, label, step in (
+                ("failed", "development", "MODEL_TIMEOUT", "模型生成超时，请重试", "生成失败", "开发"),
+                ("rejected", "input_review", "CONTENT_POLICY_VIOLATION",
+                 "输入素材或创意违反内容规则，请调整后重新提交", "审核未通过", "输入审核"),
+            ):
+                page.get_by_label("游戏创意").fill(f"Status fixture {status}")
+                with page.expect_response(f"{origin}/api/v1/create/jobs") as submitted:
+                    page.get_by_role("button", name="开始生成").click()
+                fixture_id = UUID(submitted.value.json()["jobId"])
+                page.wait_for_url(re.compile(f"jobId={fixture_id}"))
+                with database.session.begin() as db:
+                    finish_job(db, db.get(GenerationJob, fixture_id), status, stage, code, message)
+                expect(progress.get_by_role("status")).to_contain_text(label)
+                expect(progress.get_by_role("status")).to_contain_text(step)
+                expect(progress.get_by_role("alert")).to_have_text(message)
+                expect(progress.get_by_text("任务已提交", exact=True)).to_be_hidden()
             browser.close()

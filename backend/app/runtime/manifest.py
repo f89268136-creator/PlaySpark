@@ -9,6 +9,9 @@ SAFE_TYPES = {
     ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".png": "image/png",
     ".jpg": "image/jpeg", ".webp": "image/webp", ".wav": "audio/wav", ".json": "application/json",
 }
+OPENING_PAGE = "opening.html"
+PLAY_PAGE = "play.html"
+LEGACY_OPENING_PAGE = "start.html"
 
 
 def safe_type(path):
@@ -36,7 +39,10 @@ class Manifest(BaseModel):
 
 def pack(storage, game_id, version_id, files):
     prefix = f"games/{game_id}/{version_id}/"
-    manifest = Manifest(gameId=game_id, versionId=version_id, files=[
+    entry = OPENING_PAGE if OPENING_PAGE in files else (
+        LEGACY_OPENING_PAGE if LEGACY_OPENING_PAGE in files else "index.html"
+    )
+    manifest = Manifest(gameId=game_id, versionId=version_id, entry=entry, files=[
         ManifestFile(path=path, contentType=safe_type(path), byteSize=len(data),
                      sha256=sha256(data).hexdigest())
         for path, data in files.items()

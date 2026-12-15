@@ -1,74 +1,73 @@
-"""Run a guest preview with the bundled games and a temporary local database."""
+"""Run the local web app and Worker with PostgreSQL and Alibaba Cloud OSS."""
 
+from functools import partial
 from pathlib import Path
-from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
 
+from alembic import command
+from alembic.config import Config
+from dotenv import load_dotenv
 from fastapi import HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 import uvicorn
 
+from app.agents.inspect import inspect
+from app.agents.model import Model
 from app.api.main import create_app
 from app.core.config import Settings
-from app.db.models import Base
 from app.db.session import Database
 from app.runtime.main import create_runtime
-from app.storage.oss import ObjectMissing
+from app.storage.oss import ObjectStorage
+from app.worker.main import run_worker
 from scripts.seed import seed
 
 
-class PreviewStorage:
-    def __init__(self):
-        self.objects = {}
-
-    def put(self, key, data, _content_type):
-        self.objects[key] = data
-
-    def get(self, key):
-        if key not in self.objects:
-            raise ObjectMissing(key)
-        return self.objects[key]
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
 def main():
-    dist = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+    dist = PROJECT_ROOT / "frontend" / "dist"
     if not (dist / "index.html").is_file():
         raise SystemExit("Run npm run build in frontend before starting the preview.")
 
-    with TemporaryDirectory(prefix="playspark-preview-") as directory:
-        path = (Path(directory) / "preview.sqlite").as_posix()
-        settings = Settings(
-            database_url=f"sqlite:///{path}",
-            app_origin="http://127.0.0.1:4173",
-            runtime_origin="http://localhost:4174",
-        )
-        database = Database(settings.database_url)
-        Base.metadata.create_all(database.engine)
-        storage = PreviewStorage()
-        seed(database, storage)
+    load_dotenv(PROJECT_ROOT / ".env")
+    settings = Settings(app_origin="http://127.0.0.1:4173", runtime_origin="http://localhost:4174")
+    storage = ObjectStorage(settings)
+    storage.validate_config()
+    database = Database(settings.database_url)
+    command.upgrade(Config(str(PROJECT_ROOT / "backend" / "alembic.ini")), "head")
+    seed(database, storage)
 
-        app = create_app(settings, database, storage)
-        app.mount("/assets", StaticFiles(directory=dist / "assets"))
+    app = create_app(settings, database, storage)
+    app.mount("/assets", StaticFiles(directory=dist / "assets"))
 
-        @app.get("/{path:path}", include_in_schema=False)
-        def index(path: str):
-            if path == "api" or path.startswith("api/"):
-                raise HTTPException(status_code=404)
-            return FileResponse(dist / "index.html")
+    @app.get("/{path:path}", include_in_schema=False)
+    def index(path: str):
+        if path == "api" or path.startswith("api/"):
+            raise HTTPException(status_code=404)
+        return FileResponse(dist / "index.html")
 
-        gateway = uvicorn.Server(uvicorn.Config(
-            create_runtime(settings, database, storage),
-            host="127.0.0.1", port=4174, access_log=False,
-        ))
-        thread = Thread(target=gateway.run, daemon=True)
-        thread.start()
-        try:
-            uvicorn.run(app, host="127.0.0.1", port=4173, access_log=False)
-        finally:
-            gateway.should_exit = True
-            thread.join(timeout=5)
-            database.engine.dispose()
+    gateway = uvicorn.Server(uvicorn.Config(
+        create_runtime(settings, database, storage),
+        host="127.0.0.1", port=4174, access_log=False,
+    ))
+    gateway_thread = Thread(target=gateway.run, daemon=True)
+    stopped = Event()
+    inspect_game = partial(inspect, executable=settings.inspection_browser_executable)
+    worker_thread = Thread(
+        target=run_worker, args=(database, storage, Model(settings), inspect_game, stopped), daemon=True,
+    )
+    gateway_thread.start()
+    worker_thread.start()
+    try:
+        uvicorn.run(app, host="127.0.0.1", port=4173, access_log=False)
+    finally:
+        stopped.set()
+        gateway.should_exit = True
+        gateway_thread.join(timeout=5)
+        worker_thread.join(timeout=5)
+        database.engine.dispose()
 
 
 if __name__ == "__main__":

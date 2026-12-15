@@ -51,6 +51,8 @@ services:
       MODEL_BASE_URL: ${MODEL_BASE_URL:-}
       MODEL_NAME: ${MODEL_NAME:-}
       MODEL_API_KEY: ${MODEL_API_KEY:-}
+      MODEL_WIRE_API: ${MODEL_WIRE_API:-chat_completions}
+      MODEL_DEVELOPMENT_STREAM: ${MODEL_DEVELOPMENT_STREAM:-false}
     depends_on:
       initialize:
         condition: service_completed_successfully

@@ -43,6 +43,8 @@ FastAPI 从 Pydantic 模型生成 `/openapi.json`，前端生成 TypeScript 类�
 
 ### Google 与 GitHub OAuth
 
+接口契约、授权时序、账号绑定和验收场景见 [PlaySpark 登录接口设计](AUTH_API_DESIGN.md)。
+
 P0 设计两个提供方，P1 实接其中一个。FastAPI 提供 `/api/v1/auth/oauth/{provider}/start` 和 `/api/v1/auth/oauth/{provider}/callback`。服务端用一次性的 `state` 关联短时认证流程 Cookie、允许的返回路径与过期时间，绑定已有账号时同时关联其登录会话。使用提供方支持的 PKCE。回调在后端交换授权码，完成后签发应用自己的会话。
 
 | 提供方 | 身份与绑定 |
@@ -78,7 +80,7 @@ flowchart TD
 | --- | --- | --- |
 | 输入内容审核 | 读取创意与任务引用的上传素材，按平台内容规则判定。输入通过后才进入策划。 | 通过、触及红线或审核不可用。 |
 | 策划 Agent | 读取已审核的创意和图片，确定规则、胜负条件、关键测试场景，并解析用户对音乐、音效、动画的明确取舍。 | `GameSpec`，包含玩法、标题、简介、标签、玩法提示和创作选项。 |
-| 美工 Agent | 根据玩法规格和参考图片确定色板、UI 风格和素材用途。P0 用 Pillow 做图片裁切、缩放和简单合成。 | `ArtSpec`、封面与资源清单，注明图片在游戏中的用途。 |
+| 美工 Agent | 根据玩法规格和参考图片确定游戏色板，参考图片作为游戏资源交给开发节点。 | 色板与参考图片资源清单。 |
 | 配乐与音效节点 | 按创作选项分别启用，生成场景配乐和事件音效参数。P0 可用 Python 合成音频，游戏在首次用户交互后开启声音。 | `AudioSpec`，包含启用的音轨及对应场景或事件。 |
 | 动画节点 | 启用时基于美工素材和玩法规格定义角色帧序列、状态转换与过渡。 | 动画资源及其状态映射。 |
 | 开发 Agent | 消费玩法规格和已启用的资源，生成 Canvas 2D 游戏逻辑，处理输入、状态变化和重开。调用打包工具生成入口，检查脚本语法、资源路径与 manifest。 | 可供检验节点启动的候选游戏包，或构建错误。 |
@@ -108,7 +110,10 @@ flowchart TD
 
 ### 存储与加载
 
-- 上传图片使用 `uploads/{ownerId}/{assetId}/source`。游戏产物使用 `games/{gameId}/{versionId}/`，其中包括 `manifest.json`、`index.html`、`game.js` 和 `assets/`。
+- 上传图片使用 `uploads/{ownerId}/{assetId}/source`。游戏产物使用 `games/{gameId}/{versionId}/`，其中包括 manifest、`opening.html`、`play.html`、`game.js` 和 `assets/`。
+- 游戏包将 `opening.html` 登记为 manifest 入口，在游戏 iframe 内展示版本玩法说明。旧入口 `index.html` 和 `start.html` 重定向到新版开场页。试玩检验先确认说明可见，再点击「开始游戏」进入 `play.html` 并采集游戏开场画面。进入游戏后，可从画面右上角重新展开玩法提示。
+- 创作页每批并行上传两张图片，按选择顺序保留成功的图片，并按文件展示失败原因。首页从公开资源网关请求 `size=card` 封面。网关校验当前发布版本和原图完整性，缓存最大边界为 640×400 的 WebP 结果，原图体积更小时直接返回原图。详情页请求完整封面。
+- 通过试玩检验时，将审核通过的自选图片或操作前的第一张浏览器截图写为 WebP 封面，与游戏包共同保存。已有版本可运行 `python -m scripts.refresh_covers` 更新旧封面。
 - Manifest 至少包含 `schemaVersion`、`gameId`、`versionId`、`entry`，以及资源的相对路径、媒体类型、字节数和 SHA-256。构建时检查路径和文件清单。
 - 网关根据发布记录和 manifest 从私有 OSS Bucket 读取公开游戏。预览地址使用应用签发的短期凭证绑定指定版本，应用 API 验证创作者权限后签发。浏览器通过资源网关加载入口和资源。地址格式见 [游戏资源网关接口](API.md#7-游戏资源网关)。
 - 两类地址对应同一种 manifest。浏览器网络面板可查看入口和资源请求，服务日志可用版本 ID 查看命中的 OSS 对象键。

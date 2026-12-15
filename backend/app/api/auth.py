@@ -2,6 +2,7 @@ from datetime import timedelta
 from hashlib import sha256
 from secrets import token_urlsafe
 from typing import Annotated
+from unicodedata import normalize
 from uuid import UUID, uuid4
 
 from argon2 import PasswordHasher
@@ -33,6 +34,11 @@ class PublicUser(BaseModel):
     id: UUID
     email: str
     displayName: str
+    username: str | None
+
+
+class UsernameRequest(BaseModel):
+    username: str = Field(max_length=80)
 
 
 class UserResponse(BaseModel):
@@ -45,7 +51,8 @@ class SessionResponse(BaseModel):
 
 
 def public_user(user):
-    return PublicUser(id=user.id, email=user.email_normalized, displayName=user.display_name)
+    return PublicUser(id=user.id, email=user.email_normalized, displayName=user.display_name,
+                      username=user.display_name if user.username_normalized is not None else None)
 
 
 def session_for(request, db):
@@ -90,11 +97,14 @@ def login(credentials: Credentials, request: Request, response: Response, db: Db
         valid = False
     if not user or not valid:
         raise ApiError(401, "INVALID_CREDENTIALS", "邮箱或密码有误")
+    signed_in_at = now()
+    user.last_login_at = signed_in_at
     old_session = session_for(request, db)
     if old_session:
-        old_session.revoked_at = now()
+        old_session.revoked_at = signed_in_at
     token = token_urlsafe(32)
-    db.add(Session(user_id=user.id, token_hash=sha256(token.encode()).hexdigest(), expires_at=now() + LIFETIME))
+    db.add(Session(user_id=user.id, token_hash=sha256(token.encode()).hexdigest(),
+                   created_at=signed_in_at, expires_at=signed_in_at + LIFETIME))
     db.commit()
     response.set_cookie(COOKIE, token, httponly=True, samesite="lax",
                         secure=request.app.state.settings.app_origin.startswith("https://"),
@@ -119,3 +129,19 @@ def logout(request: Request, db: Db):
 def session_view(request: Request, db: Db):
     session = session_for(request, db)
     return {"authenticated": bool(session), "user": public_user(db.get(User, session.user_id)) if session else None}
+
+
+@router.put("/profile/username", response_model=UserResponse, dependencies=[Depends(check_origin)])
+def set_username(payload: UsernameRequest, owner: Creator, db: Db):
+    username = normalize("NFKC", payload.username).strip()
+    if not 2 <= len(username) <= 24 or any(not (char.isalnum() or char in "_-") for char in username):
+        raise ApiError(422, "INVALID_USERNAME", "用户名需为 2–24 个字，可用文字、数字、下划线和连字符")
+    user = db.get(User, owner)
+    user.display_name = username
+    user.username_normalized = normalize("NFKC", username.casefold())
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise ApiError(409, "USERNAME_IN_USE", "这个用户名已被使用，请换一个") from None
+    return {"user": public_user(user)}

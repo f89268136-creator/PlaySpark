@@ -30,11 +30,14 @@ def created_at():
 
 class User(Base):
     __tablename__ = "users"
+    __table_args__ = (UniqueConstraint("username_normalized", name="uq_users_username_normalized"),)
     id = uuid_id()
     email_normalized = mapped_column(String(320), nullable=False, unique=True)
     password_hash = mapped_column(String(255), nullable=False)
     display_name = mapped_column(String(80), nullable=False)
+    username_normalized = mapped_column(String(80))
     created_at = created_at()
+    last_login_at = mapped_column(DateTime(timezone=True))
 
 
 class Session(Base):
@@ -66,21 +69,26 @@ class Game(Base):
     id = uuid_id()
     owner_id = mapped_column(ForeignKey("users.id"), nullable=False)
     created_at = created_at()
+    unpublished_at = mapped_column(DateTime(timezone=True))
+    deleted_at = mapped_column(DateTime(timezone=True))
 
 
 class GenerationJob(Base):
     __tablename__ = "generation_jobs"
     __table_args__ = (
         ForeignKeyConstraint(["game_id", "owner_id"], ["games.id", "games.owner_id"]),
+        ForeignKeyConstraint(["cover_asset_id"], ["assets.id"], name="fk_generation_jobs_cover_asset"),
         UniqueConstraint("owner_id", "idempotency_key"),
         UniqueConstraint("id", "game_id", "planned_version_id"),
         CheckConstraint("status IN ('pending','running','succeeded','failed','rejected')"),
         Index("ix_jobs_pending", "created_at", "id", postgresql_where=text("status = 'pending'")),
         Index("ix_jobs_running_lease", "lease_expires_at", postgresql_where=text("status = 'running'")),
+        Index("ix_jobs_owner_created", "owner_id", "created_at", "id"),
     )
     id = uuid_id()
     owner_id = mapped_column(ForeignKey("users.id"), nullable=False)
     game_id = mapped_column(Uuid, nullable=False)
+    cover_asset_id = mapped_column(Uuid)
     prompt = mapped_column(Text, nullable=False)
     idempotency_key = mapped_column(String(128), nullable=False)
     request_hash = mapped_column(String(64), nullable=False)

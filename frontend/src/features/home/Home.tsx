@@ -7,6 +7,12 @@ function normalize(value: string) {
   return value.normalize('NFKC').trim().toLocaleLowerCase('zh-CN');
 }
 
+function cardCover(coverUrl: string) {
+  const url = new URL(coverUrl, window.location.href);
+  url.searchParams.set('size', 'card');
+  return url.toString();
+}
+
 export function Home() {
   const feed = useQuery({ queryKey: ['feed'], queryFn: () => api<{ items: Game[] }>('/home/games') });
   const games = feed.data?.items ?? [];
@@ -44,10 +50,10 @@ export function Home() {
       <div className="hero-copy">
         <h1>发现游戏</h1>
         <p>打开一局，玩玩别人脑海里的世界。</p>
-        <Link className="button" to="/create">创作游戏 <span aria-hidden>↗</span></Link>
+        <Link className="button" to="/create">创意工坊 <span aria-hidden>↗</span></Link>
       </div>
       {games[0] && <Link to={`/play/${games[0].gameId}`} className="hero-art" aria-label={`游玩 ${games[0].title}`}>
-        <img src={games[0].coverUrl} alt="" fetchPriority="high" />
+        <img src={cardCover(games[0].coverUrl)} alt="" fetchPriority="high" />
         <span>{games[0].title} <b aria-hidden>▶</b></span>
       </Link>}
     </section>
@@ -71,11 +77,19 @@ export function Home() {
       </div>}
       <div className="game-grid">
         {visibleGames.map((game) => <Link key={game.gameId} className="game-card" to={`/play/${game.gameId}`}>
-          <img className="game-cover" src={game.coverUrl} alt="" loading="lazy" decoding="async" />
+          <img className="game-cover" src={cardCover(game.coverUrl)} alt="" loading="lazy" decoding="async" />
           <div className="card-copy">
-            <h3>{game.title}</h3><p>{game.description}</p>
-            <p className="byline">{game.authorName} <time dateTime={game.publishedAt}>{new Date(game.publishedAt).toLocaleDateString('zh-CN')}</time></p>
-            <div className="tags">{game.tags.map((tag) => <span key={tag}>{tag}</span>)}</div>
+            <h3>{game.title}</h3>
+            <p className="game-card-description">{game.description}</p>
+            <p className="byline">
+              <span>{game.authorName}</span>
+              <time dateTime={game.publishedAt}>{new Date(game.publishedAt).toLocaleDateString('zh-CN')}</time>
+            </p>
+            <div className="tags card-tags">
+              {game.tags.length ? game.tags.slice(0, 2).map((tag) => <span key={tag}>{tag}</span>) : <span>暂无标签</span>}
+              {game.tags.length > 2 && <span aria-label={`另有 ${game.tags.length - 2} 个标签`}>+{game.tags.length - 2}</span>}
+            </div>
+            <span className="card-details-link">查看详情 <span aria-hidden>↗</span></span>
           </div>
         </Link>)}
       </div>

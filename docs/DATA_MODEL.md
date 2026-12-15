@@ -27,11 +27,11 @@ erDiagram
 
 | 表 | 字段 | 约束与用途 |
 | --- | --- | --- |
-| `users` | `id`、`email_normalized`、`password_hash`、`display_name`、`created_at` | 标准化邮箱唯一。P0 邮箱账号使用 Argon2id 哈希。用于展示的作者名通过 `display_name` 提供。 |
+| `users` | `id`、`email_normalized`、`password_hash`、`display_name`、`username_normalized`、`created_at`、`last_login_at` | 标准化邮箱唯一，邮箱账号使用 Argon2id 哈希。设置用户名后，`display_name` 保存作者名，`username_normalized` 按归一化值唯一。旧账号可在登录后补设用户名。成功登录时写入 `last_login_at`。 |
 | `sessions` | `id`、`user_id`、`token_hash`、`created_at`、`expires_at`、可空的 `revoked_at` | `token_hash` 唯一。会话 Cookie 的原始令牌由客户端持有。有效期内且未撤销的记录可以通过账号权限校验。 |
 | `assets` | `id`、`owner_id`、`object_key`、`content_type`、`width`、`height`、`byte_size`、`sha256`、`created_at` | `owner_id` 指向用户。对象键唯一。上传校验和对象写入成功后创建记录。 |
-| `games` | `id`、`owner_id`、`created_at` | `owner_id` 指向用户。游戏是稳定的逻辑实体，卡片元数据随版本保存。 |
-| `generation_jobs` | `id`、`game_id`、`owner_id`、`prompt`、`idempotency_key`、`request_hash`、`planned_version_id`、`status`、`current_stage`、`rework_round`、`last_event_seq`、`created_at`，以及可空的 `generation_options`、`lease_token`、`lease_expires_at`、`started_at`、`finished_at`、`error_code`、`error_message` | `(owner_id, idempotency_key)` 唯一。`planned_version_id` 唯一，用于定位本次任务上传的对象前缀。`(game_id, owner_id)` 引用游戏及其所有者。 |
+| `games` | `id`、`owner_id`、`created_at`、`unpublished_at`、`deleted_at` | `owner_id` 指向用户。游戏是稳定的逻辑实体，卡片元数据随版本保存。下线时写入 `unpublished_at`，重新发布时清空。删除时写入 `deleted_at`，保留关联记录和私有 OSS 文件。 |
+| `generation_jobs` | `id`、`game_id`、`owner_id`、`prompt`、`idempotency_key`、`request_hash`、`planned_version_id`、`status`、`current_stage`、`rework_round`、`last_event_seq`、`created_at`，以及可空的 `cover_asset_id`、`generation_options`、`lease_token`、`lease_expires_at`、`started_at`、`finished_at`、`error_code`、`error_message` | `(owner_id, idempotency_key)` 唯一。`planned_version_id` 唯一，用于定位本次任务上传的对象前缀。`(game_id, owner_id)` 引用游戏及其所有者。`cover_asset_id` 指向创作者选定的封面素材，空值使用开场截图。 |
 | `job_assets` | `job_id`、`asset_id`、`position` | `(job_id, asset_id)` 为主键，同一任务内 `position` 唯一。创建任务时校验素材和任务创建者一致，保留输入顺序。无图片任务关联零条记录。 |
 | `job_events` | `job_id`、`seq`、可空的 `agent_name`、`stage`、`outcome`、`message`、`occurred_at`、`rework_round`，以及可空的 `duration_ms`、`error_code` | `(job_id, seq)` 为主键。同一任务的序号在持有任务行锁时分配。记录审核结果、跳过原因、返工步骤和简短错误摘要。 |
 | `game_versions` | `id`、`game_id`、`source_type`、可空的 `job_id`、`title`、`description`、`tags`、`instructions`、`cover_path`、`manifest_key`、`object_prefix`、`validated_at` | `source_type` 为 `generated` 或 `seed`。生成版本必须关联任务，同一任务最多一个就绪版本，版本属于任务对应的游戏。预置版本允许 `job_id` 为空。`cover_path` 是 manifest 中的相对路径。 |

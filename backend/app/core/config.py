@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import SecretStr
 from pydantic_settings import BaseSettings
 
@@ -16,4 +18,6 @@ class Settings(BaseSettings):
     model_base_url: str = ""
     model_name: str = ""
     model_api_key: SecretStr = SecretStr("")
+    model_wire_api: Literal["chat_completions", "responses"] = "chat_completions"
+    model_development_stream: bool = False
     inspection_browser_executable: str = ""

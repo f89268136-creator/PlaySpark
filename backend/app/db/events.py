@@ -1,5 +1,5 @@
 from app.core.logging import log
-from app.db.models import JobEvent
+from app.db.models import JobEvent, now
 
 
 def append_event(db, job, stage, outcome, message, *, agent=None, duration=None, error_code=None):
@@ -10,3 +10,11 @@ def append_event(db, job, stage, outcome, message, *, agent=None, duration=None,
     log("worker" if job.lease_token else "api", "job.step", jobId=job.id, gameId=job.game_id,
         versionId=job.planned_version_id, stage=stage, result=outcome, agentName=agent,
         durationMs=duration, errorCode=error_code, reworkRound=job.rework_round or 0)
+
+
+def finish_job(db, job, status, stage, code=None, message=None):
+    job.status, job.current_stage = status, stage
+    job.finished_at = now()
+    job.error_code, job.error_message = code, message
+    append_event(db, job, stage, status, message or "游戏已就绪", error_code=code)
+    job.lease_token = job.lease_expires_at = None

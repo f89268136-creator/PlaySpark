@@ -27,8 +27,9 @@
 | `POST /api/v1/auth/login` | 登录表单提交 | `email`、`password` | `200`，返回 `user` 并设置会话 Cookie。 | `401 INVALID_CREDENTIALS` |
 | `POST /api/v1/auth/logout` | 登录用户点击退出 | 会话 Cookie | `204`，撤销当前会话并清除 Cookie。 | `401 AUTH_REQUIRED` |
 | `GET /api/v1/auth/session` | 应用恢复登录态，Create 路由判断权限 | 可选会话 Cookie | `200`。有效会话返回 `{authenticated: true, user: User}`，游客、过期或已撤销会话返回 `{authenticated: false, user: null}`。 | — |
+| `PUT /api/v1/auth/profile/username` | 登录后设置用户名 | 会话 Cookie 和 JSON `{ username }` | `200`，返回更新后的 `user`。 | `401 AUTH_REQUIRED`、`409 USERNAME_IN_USE`、`422 INVALID_USERNAME` |
 
-`User` 包含 `id`、`email`、`displayName`，供当前用户的登录界面使用。Home 和 Play 使用公开作者名。
+`User` 包含 `id`、`email`、`displayName`、可空的 `username`，供当前用户的登录界面使用。邮箱和密码用于登录，登录成功时保存新会话及最近登录时间。用户名支持 2–24 个文字、数字、下划线或连字符。按 Unicode NFKC 和大小写折叠后的值判断唯一性。Home 和 Play 通过 `displayName` 展示公开作者名。
 
 ## 4. Home 已发布游戏流
 
@@ -54,12 +55,19 @@
 | 方法与路径 | 页面调用 | 输入 | 成功响应 | 主要错误 |
 | --- | --- | --- | --- | --- |
 | `POST /api/v1/create/assets/images` | 在创意输入区选中图片后上传 | `multipart/form-data`，单个 `file` | `201`，返回 `assetId`、`contentType`、`width`、`height`。 | `413 IMAGE_TOO_LARGE`、`415 UNSUPPORTED_IMAGE` |
-| `POST /api/v1/create/jobs` | 点击开始生成 | JSON `{ prompt, imageAssetIds }`，请求头 `Idempotency-Key` | `202`，返回 `{ jobId, status }`。首次提交为 `pending`。 | `404 RESOURCE_NOT_FOUND`、`409 IDEMPOTENCY_CONFLICT` |
+| `POST /api/v1/create/jobs` | 点击开始生成 | JSON `{ prompt, imageAssetIds, coverAssetId? }`，请求头 `Idempotency-Key` | `202`，返回 `{ jobId, status }`。首次提交为 `pending`。 | `404 RESOURCE_NOT_FOUND`、`409 IDEMPOTENCY_CONFLICT` |
 | `GET /api/v1/create/jobs/{jobId}` | 创建任务后轮询或刷新页面后恢复进度 | `jobId` | `200`，返回 `JobSnapshot`，涵盖审核、生成、跳过、返工和结果。 | `404 RESOURCE_NOT_FOUND` |
-| `POST /api/v1/create/games/{gameId}/versions/{versionId}/preview` | 点击试玩或更新失效的预览地址 | `gameId`、`versionId` | `200`，返回 `{ entryUrl, expiresAt }`，可加载该版本的预览入口。 | `404 RESOURCE_NOT_FOUND`、`409 VERSION_NOT_READY` |
+| `GET /api/v1/create/games` | 打开 Create 或刷新「我的作品」 | 会话 Cookie | `200`，返回当前创作者的 `{ items: CreatorGame[] }`，按创建时间倒序。 | `401 AUTH_REQUIRED` |
+| `POST /api/v1/create/games/{gameId}/versions/{versionId}/preview` | 点击试玩或更新失效的预览地址 | `gameId`、`versionId` | `200`，返回 `{ entryUrl, expiresAt, instructions }`。前端先展示该版本的玩法提示，再加载预览入口。 | `404 RESOURCE_NOT_FOUND`、`409 VERSION_NOT_READY` |
 | `PUT /api/v1/create/games/{gameId}/publication` | 点击发布 | `gameId` 和 JSON `{ versionId }` | `200`，返回 `{ gameId, versionId, publishedAt }`。 | `404 RESOURCE_NOT_FOUND`、`409 VERSION_NOT_READY` |
+| `POST /api/v1/create/games/{gameId}/unpublish` | 点击下线游戏 | `gameId` | `204`，撤下公开发布。创作者仍可试玩和重新发布。 | `401 AUTH_REQUIRED`、`404 RESOURCE_NOT_FOUND` |
+| `DELETE /api/v1/create/games/{gameId}` | 创作者确认删除作品 | `gameId` | `204`，从作品列表移除游戏并撤下公开发布，已有试玩链接失效。 | `401 AUTH_REQUIRED`、`404 RESOURCE_NOT_FOUND` |
 
 `imageAssetIds` 可以为空。使用图片时引用已完成上传且属于当前创作者的素材，图片用途写入 `prompt`。相同用户以同一 `Idempotency-Key` 重发相同请求时获得原任务，键相同而请求内容不同时返回 `409`。
+
+`coverAssetId` 可引用当前创作者已上传的图片，随创意和参考图接受输入审核。留空时使用通过试玩检验的候选游戏在首次操作前的开场截图。首页和游玩页从发布版本读取同一张封面。
+
+`CreatorGame` 包含 `gameId`、`jobId`、`title`、`status`、`createdAt` 和布尔值 `published`、`offline`。生成前使用创意摘要作为标题，完成后使用游戏标题。`published` 表示对应版本已公开发布，`offline` 表示游戏已下线。点击作品按 `jobId` 恢复详情。
 
 `JobSnapshot` 字段如下。
 
@@ -75,6 +83,8 @@
 终态响应包含最终步骤，前端收到 `succeeded`、`failed` 或 `rejected` 后停止轮询。输入审核命中红线使用 `CONTENT_POLICY_VIOLATION`，输入审核服务不可用时使用 `CONTENT_REVIEW_UNAVAILABLE`。试玩浏览器无法启动时使用 `INSPECTION_UNAVAILABLE`。试玩检验发现的问题写入步骤摘要，返工耗尽且问题仍阻碍交付时以 `QUALITY_CHECK_FAILED` 结束。拒绝和失败任务的 `result` 为 `null`。
 
 预览只签发通过试玩检验、可读取的自有草稿版本。发布按游戏更新当前公开版本，重复发布同一个版本返回已有发布记录。成功后刷新 Home 的游戏流。
+
+下线和删除仅由作品所有者操作，重复提交返回 `204`。两者都会使游戏从首页移除，使游客游玩地址和已缓存资源的条件请求返回 `404`。删除还会使创作任务详情和私有试玩地址返回 `404`，排队或运行中的任务结束并记录 `GAME_DELETED`。
 
 ## 7. 游戏资源网关
 

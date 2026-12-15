@@ -69,7 +69,8 @@ class TelemetryLimit:
 def public_versions():
     return (select(GamePublication, GameVersion, User.display_name)
             .join(GameVersion, GamePublication.version_id == GameVersion.id)
-            .join(Game, Game.id == GamePublication.game_id).join(User, User.id == Game.owner_id))
+            .join(Game, Game.id == GamePublication.game_id).join(User, User.id == Game.owner_id)
+            .where(Game.deleted_at.is_(None)))
 
 
 def public_url(request, version, path):

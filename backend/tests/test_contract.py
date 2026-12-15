@@ -64,11 +64,11 @@ def test_scaffold():
 
 def test_openapi_follows_documented_routes(project):
     client, _, _, _ = project
-    documented = dict((path, method.lower()) for method, path in re.findall(
-        r"^\| `(GET|POST|PUT) (/api/v1/[^`]+)`", (ROOT / "docs/API.md").read_text(encoding="utf-8"), re.M
-    ))
+    documented = {(path, method.lower()) for method, path in re.findall(
+        r"^\| `(GET|POST|PUT|DELETE) (/api/v1/[^`]+)`", (ROOT / "docs/API.md").read_text(encoding="utf-8"), re.M
+    )}
     paths = client.get("/openapi.json").json()["paths"]
-    assert {path: next(iter(operations)) for path, operations in paths.items()} == documented
+    assert {(path, method) for path, operations in paths.items() for method in operations} == documented
 
 
 def test_guest_and_authentication(project):
@@ -81,6 +81,83 @@ def test_guest_and_authentication(project):
     assert client.get("/api/v1/auth/session").json()["user"]["id"] == user_id
     assert client.post("/api/v1/auth/logout", headers={"Origin": ORIGIN}).status_code == 204
     assert client.get("/api/v1/auth/session").json()["authenticated"] is False
+
+
+def test_username_and_account_survive_new_session_and_app_restart(project):
+    from argon2 import PasswordHasher
+    from sqlalchemy import select
+    from app.api.main import create_app
+    from app.db.models import Session, User
+    from app.db.session import Database
+
+    client, _, database, storage = project
+    route = "/api/v1/auth/profile/username"
+    origin = {"Origin": ORIGIN}
+    assert client.put(route, json={"username": "松鼠Nova"}, headers=origin).status_code == 401
+    owner = login(client)
+    renamed = client.put(route, json={"username": " 松鼠Nova "}, headers=origin)
+    assert renamed.status_code == 200
+    assert renamed.json()["user"]["username"] == "松鼠Nova"
+    assert renamed.json()["user"]["displayName"] == "松鼠Nova"
+    assert client.post("/api/v1/auth/logout", headers=origin).status_code == 204
+
+    login(client, "second@example.com")
+    duplicate = client.put(route, json={"username": "松鼠ＮＯＶＡ"}, headers=origin)
+    assert duplicate.status_code == 409
+    assert duplicate.json()["code"] == "USERNAME_IN_USE"
+    assert client.get("/api/v1/auth/session").json()["user"]["username"] is None
+
+    database_after_restart = Database(database.engine.url)
+    try:
+        with database_after_restart.session() as db:
+            user = db.get(User, UUID(owner))
+            assert user.username_normalized == "松鼠nova"
+            assert PasswordHasher().verify(user.password_hash, "comfortable-password")
+            signed_in = db.scalar(select(Session).where(Session.user_id == user.id))
+            assert signed_in.revoked_at is not None
+            assert user.last_login_at == signed_in.created_at
+        with TestClient(create_app(client.app.state.settings, database_after_restart, storage), base_url=ORIGIN) as reopened:
+            authenticated = reopened.post("/api/v1/auth/login", headers=origin, json={
+                "email": "player@example.com", "password": "comfortable-password",
+            })
+            assert authenticated.status_code == 200
+            assert authenticated.json()["user"]["id"] == owner
+            assert reopened.get("/api/v1/auth/session").json()["user"]["username"] == "松鼠Nova"
+    finally:
+        database_after_restart.engine.dispose()
+
+
+def test_creator_library_restores_all_own_jobs_after_sign_in(project):
+    from app.db.models import GenerationJob
+
+    client, _, database, _ = project
+    library = "/api/v1/create/games"
+    origin = {"Origin": ORIGIN}
+    assert client.get(library).status_code == 401
+    assert client.get("/api/v1/home/games").status_code == 200
+    login(client)
+    assert client.get(library).json() == {"items": []}
+    created = {}
+    for status in ("running", "pending", "failed", "rejected"):
+        created[status] = client.post("/api/v1/create/jobs", json={"prompt": f"{status} puzzle"},
+                                      headers={**origin, "Idempotency-Key": status}).json()["jobId"]
+    with database.session.begin() as db:
+        for status, job_id in created.items():
+            db.get(GenerationJob, UUID(job_id)).status = status
+    client.post("/api/v1/auth/logout", headers=origin)
+
+    login(client, "another@example.com")
+    assert client.get(library).json() == {"items": []}
+    assert client.get(f"/api/v1/create/jobs/{created['running']}").status_code == 404
+    assert client.post("/api/v1/auth/login", headers=origin, json={
+        "email": "player@example.com", "password": "comfortable-password",
+    }).status_code == 200
+    response = client.get(library)
+    assert response.headers["cache-control"] == "no-store"
+    works = response.json()["items"]
+    assert [work["status"] for work in works] == list(reversed(created))
+    assert all(work["jobId"] == created[work["status"]] and not work["published"] for work in works)
+    assert all(work["title"] == f'{work["status"]} puzzle' for work in works)
 
 
 def test_job_owner_and_idempotency(project):
@@ -96,6 +173,39 @@ def test_job_owner_and_idempotency(project):
     assert client.get(url).json()["events"][0]["stage"] == "queued"
     login(client, "second@example.com")
     assert client.get(url).status_code == 404
+
+
+def test_custom_cover_is_owned_and_persisted_without_changing_existing_job_hashes(project):
+    from hashlib import sha256
+    from io import BytesIO
+    from PIL import Image
+    from app.db.models import GenerationJob
+
+    client, _, database, _ = project
+    login(client)
+    image = BytesIO()
+    Image.new("RGB", (20, 20), "#123456").save(image, "PNG")
+    upload = client.post("/api/v1/create/assets/images", files={"file": ("cover.png", image.getvalue(), "image/png")},
+                         headers={"Origin": ORIGIN})
+    cover_id = upload.json()["assetId"]
+    route = "/api/v1/create/jobs"
+    headers = {"Origin": ORIGIN, "Idempotency-Key": "cover"}
+    payload = {"prompt": "A maze", "coverAssetId": cover_id}
+    job = client.post(route, json=payload, headers=headers)
+    assert job.status_code == 202
+    with database.session() as db:
+        assert db.get(GenerationJob, UUID(job.json()["jobId"])).cover_asset_id == UUID(cover_id)
+    assert client.post(route, json={"prompt": "A maze"}, headers=headers).status_code == 409
+
+    old_headers = {"Origin": ORIGIN, "Idempotency-Key": "before-cover"}
+    old_job = client.post(route, json={"prompt": "A maze"}, headers=old_headers).json()
+    with database.session() as db:
+        job = db.get(GenerationJob, UUID(old_job["jobId"]))
+        assert job.request_hash == sha256(b'{"prompt":"A maze","imageAssetIds":[]}').hexdigest()
+    assert client.post(route, json={"prompt": "A maze", "coverAssetId": None}, headers=old_headers).json() == old_job
+
+    login(client, "other@example.com")
+    assert client.post(route, json=payload, headers=headers).status_code == 404
 
 
 def test_worker_expired_lease_is_recorded(project):
@@ -118,6 +228,31 @@ def test_worker_expired_lease_is_recorded(project):
     assert snapshot["events"][-1]["outcome"] == "failed"
 
 
+def test_worker_heartbeat_renews_the_same_running_lease(project):
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    from app.db.models import GenerationJob, as_utc, now
+    from app.worker.main import claim, keep_lease_alive
+
+    client, _, database, _ = project
+    login(client)
+    job = client.post("/api/v1/create/jobs", json={"prompt": "A maze"},
+                      headers={"Origin": ORIGIN, "Idempotency-Key": "heartbeat"}).json()
+    job_id = UUID(job["jobId"])
+    _, token = claim(database)
+    old_expiry = now() + timedelta(seconds=10)
+    with database.session.begin() as db:
+        db.get(GenerationJob, job_id).lease_expires_at = old_expiry
+
+    ticks = iter((False, True))
+    keep_lease_alive(database, job_id, token, SimpleNamespace(wait=lambda _: next(ticks)))
+    with database.session() as db:
+        job = db.get(GenerationJob, job_id)
+        assert job.lease_token == token
+        assert as_utc(job.lease_expires_at) > old_expiry
+
+
 def test_preview_then_public_play(project):
     from app.db.models import GameVersion, GenerationJob
     from app.runtime.manifest import pack
@@ -125,6 +260,7 @@ def test_preview_then_public_play(project):
     client, runtime, database, storage = project
     login(client)
     headers = {"Origin": ORIGIN, "Idempotency-Key": "publish-job"}
+    assert client.put("/api/v1/auth/profile/username", json={"username": "MazeMaker"}, headers=headers).status_code == 200
     response = client.post("/api/v1/create/jobs", json={"prompt": "A maze"}, headers=headers)
     job_id = UUID(response.json()["jobId"])
     with database.session.begin() as db:
@@ -137,19 +273,88 @@ def test_preview_then_public_play(project):
                            cover_path="index.html", manifest_key=key, object_prefix=prefix))
     play = f"/api/v1/play/games/{game_id}"
     assert client.get(play).status_code == 404
+    draft = client.get("/api/v1/create/games").json()["items"][0]
+    assert (draft["title"], draft["status"], draft["published"]) == ("Maze", "succeeded", False)
     response = client.post(f"/api/v1/create/games/{game_id}/versions/{version_id}/preview", headers=headers)
+    assert response.json()["instructions"] == "Arrows"
     path = urlsplit(response.json()["entryUrl"]).path
     assert runtime.get(path).headers["cache-control"] == "private, no-store"
     publication = f"/api/v1/create/games/{game_id}/publication"
     payload = {"versionId": str(version_id)}
     published = client.put(publication, json=payload, headers=headers).json()
     assert client.put(publication, json=payload, headers=headers).json() == published
+    assert client.get("/api/v1/create/games").json()["items"][0]["published"]
     assert client.post("/api/v1/auth/logout", headers=headers).status_code == 204
-    assert client.get("/api/v1/home/games").json()["items"][0]["title"] == "Maze"
+    card = client.get("/api/v1/home/games").json()["items"][0]
+    assert (card["title"], card["authorName"]) == ("Maze", "MazeMaker")
     game = client.get(play).json()
     assert game["versionId"] == str(version_id)
     assert runtime.get(urlsplit(game["entryUrl"]).path).content == b"Playable sample"
     assert runtime.get(f"/public/{game_id}/{version_id}/undeclared.js").status_code == 404
+
+    resource = f"/api/v1/create/games/{game_id}"
+    public_path = urlsplit(game["entryUrl"]).path
+    tag = runtime.get(public_path).headers["etag"]
+    assert client.post(resource + "/unpublish", headers=headers).status_code == 401
+    assert client.delete(resource, headers=headers).status_code == 401
+    login(client, "other@example.com")
+    assert client.post(resource + "/unpublish", headers=headers).status_code == 404
+    assert client.delete(resource, headers=headers).status_code == 404
+    assert client.get(play).status_code == 200
+    assert client.post("/api/v1/auth/login", headers=headers, json={
+        "email": "player@example.com", "password": "comfortable-password",
+    }).status_code == 200
+
+    for _ in range(2):
+        assert client.post(resource + "/unpublish", headers=headers).status_code == 204
+    offline = client.get("/api/v1/create/games").json()["items"][0]
+    assert offline["offline"] and not offline["published"]
+    assert client.get("/api/v1/home/games").json()["items"] == []
+    assert client.get(play).status_code == 404
+    assert runtime.get(public_path, headers={"If-None-Match": tag}).status_code == 404
+    assert runtime.get(path).status_code == 200
+    assert client.put(publication, json=payload, headers=headers).status_code == 200
+    assert runtime.get(public_path).status_code == 200
+    assert not client.get("/api/v1/create/games").json()["items"][0]["offline"]
+
+    for _ in range(2):
+        assert client.delete(resource, headers=headers).status_code == 204
+    assert client.get("/api/v1/create/games").json()["items"] == []
+    assert client.get(f"/api/v1/create/jobs/{job_id}").status_code == 404
+    assert client.get("/api/v1/home/games").json()["items"] == []
+    assert client.get(play).status_code == 404
+    assert runtime.get(public_path, headers={"If-None-Match": tag}).status_code == 404
+    assert runtime.get(path).status_code == 404
+    assert client.put(publication, json=payload, headers=headers).status_code == 404
+    assert client.post(f"{resource}/versions/{version_id}/preview", headers=headers).status_code == 404
+
+
+def test_deleting_pending_and_running_games_clears_worker_lease(project):
+    from app.db.models import GenerationJob
+    from app.worker.main import LeaseLost, claim, leased
+
+    client, _, database, _ = project
+    login(client)
+    for status in ("pending", "running"):
+        headers = {"Origin": ORIGIN, "Idempotency-Key": status}
+        payload = {"prompt": "A maze"}
+        request = client.post("/api/v1/create/jobs", json=payload, headers=headers)
+        job_id = UUID(request.json()["jobId"])
+        if status == "running":
+            assert (lease := claim(database))[0] == job_id
+        with database.session() as db:
+            game_id = db.get(GenerationJob, job_id).game_id
+        assert client.delete(f"/api/v1/create/games/{game_id}", headers=headers).status_code == 204
+        with database.session() as db:
+            job = db.get(GenerationJob, job_id)
+            assert job.status == "failed" and job.error_code == "GAME_DELETED"
+            assert job.lease_token is None
+            if status == "running":
+                with pytest.raises(LeaseLost):
+                    leased(db, *lease)
+        assert claim(database) is None
+        assert client.post("/api/v1/create/jobs", json=payload, headers=headers).status_code == 404
+        assert client.get("/api/v1/create/games").json()["items"] == []
 
 
 def test_runtime_revalidates_public_assets_without_another_storage_read(project):
@@ -186,3 +391,43 @@ def test_runtime_revalidates_public_assets_without_another_storage_read(project)
         db.delete(db.get(GamePublication, game_id))
     assert runtime.get(path, headers={"If-None-Match": tag}).status_code == 404
     assert storage.reads == []
+
+
+def test_card_cover_is_smaller_and_revalidates_only_while_published(project):
+    from io import BytesIO
+    from PIL import Image
+    from app.db.models import GamePublication, GameVersion
+    from app.runtime.manifest import Manifest, pack
+    from scripts.seed import seed
+
+    client, runtime, database, storage = project
+    seed(database, storage)
+    game = client.get("/api/v1/home/games").json()["items"][0]
+    game_id = UUID(game["gameId"])
+    with database.session.begin() as db:
+        version = db.get(GameVersion, db.get(GamePublication, game_id).version_id)
+        manifest = Manifest.model_validate_json(storage.get(version.manifest_key))
+        files = {item.path: storage.get(version.object_prefix + item.path) for item in manifest.files}
+        full = BytesIO()
+        Image.effect_noise((800, 500), 38).convert("RGB").save(full, "WEBP", lossless=True)
+        files[version.cover_path] = full.getvalue()
+        pack(storage, game_id, version.id, files)
+
+    cover_path = urlsplit(game["coverUrl"]).path
+    original = runtime.get(cover_path)
+    thumbnail = runtime.get(cover_path, params={"size": "card"})
+    assert original.content == full.getvalue()
+    assert thumbnail.status_code == 200 and thumbnail.headers["content-type"] == "image/webp"
+    assert thumbnail.headers["etag"] != original.headers["etag"]
+    with Image.open(BytesIO(thumbnail.content)) as image:
+        assert image.size == (640, 400)
+    assert len(thumbnail.content) < len(original.content)
+    storage.reads.clear()
+    conditional = {"If-None-Match": thumbnail.headers["etag"]}
+    assert runtime.get(cover_path, params={"size": "card"}, headers=conditional).status_code == 304
+    assert not storage.reads
+
+    with database.session.begin() as db:
+        db.delete(db.get(GamePublication, game_id))
+    assert runtime.get(cover_path, params={"size": "card"}, headers=conditional).status_code == 404
+    assert not storage.reads

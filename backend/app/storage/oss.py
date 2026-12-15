@@ -15,13 +15,18 @@ class ObjectStorage:
     def __init__(self, settings):
         self.settings = settings
 
+    def validate_config(self):
+        settings = self.settings
+        if not all((settings.oss_region, settings.oss_bucket,
+                    settings.oss_access_key_id.get_secret_value(), settings.oss_access_key_secret.get_secret_value())):
+            raise StorageUnavailable("OSS runtime configuration is incomplete")
+
     @cached_property
     def client(self):
+        self.validate_config()
         settings = self.settings
         access_key = settings.oss_access_key_id.get_secret_value()
         secret_key = settings.oss_access_key_secret.get_secret_value()
-        if not all((settings.oss_region, settings.oss_bucket, access_key, secret_key)):
-            raise StorageUnavailable("OSS runtime configuration is incomplete")
         config = oss.config.load_default()
         config.region = settings.oss_region
         if settings.oss_endpoint:
@@ -34,7 +39,7 @@ class ObjectStorage:
     def put(self, key, data, content_type):
         try:
             self.client.put_object(oss.PutObjectRequest(
-                bucket=self.settings.oss_bucket, key=key, body=data, content_type=content_type
+                bucket=self.settings.oss_bucket, key=key, body=data, content_type=content_type, acl="private"
             ))
         except oss.exceptions.OperationError as error:
             raise StorageUnavailable("OSS write failed") from error
@@ -45,7 +50,7 @@ class ObjectStorage:
             with result.body as body:
                 return body.read()
         except oss.exceptions.OperationError as error:
-            source = getattr(error, "inner_error", error)
+            source = error.unwrap()
             if getattr(source, "code", None) in {"NoSuchKey", "NoSuchObject"}:
                 raise ObjectMissing(key) from error
             raise StorageUnavailable("OSS read failed") from error

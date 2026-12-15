@@ -6,6 +6,7 @@ export type Game = components['schemas']['GameCard'];
 export type PlayGame = components['schemas']['PlayGame'];
 export type JobSnapshot = components['schemas']['JobSnapshot'];
 export type JobAccepted = components['schemas']['JobAccepted'];
+export type CreatorGames = components['schemas']['CreatorGames'];
 export type ImageResult = components['schemas']['ImageResult'];
 export type PreviewResult = components['schemas']['PreviewResult'];
 

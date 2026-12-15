@@ -1,11 +1,15 @@
 from html import escape
 from io import BytesIO
 import math
-import random
 import struct
 import wave
 
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image
+
+from app.runtime.manifest import OPENING_PAGE, PLAY_PAGE
+
+OPENING_COVER_PATH = "assets/opening-cover.webp"
+CUSTOM_COVER_PATH = "assets/custom-cover.webp"
 
 
 def wave_bytes(frequency, duration):
@@ -20,26 +24,12 @@ def wave_bytes(frequency, duration):
     return data.getvalue()
 
 
-def cover(colors, reference=None):
-    image = Image.new("RGB", (900, 560), colors.background)
-    if reference:
-        with Image.open(BytesIO(reference)) as source:
-            image = ImageOps.fit(source.convert("RGB"), image.size)
-    else:
-        draw = ImageDraw.Draw(image)
-        randomizer = random.Random(17)
-        for _ in range(95):
-            x, y = randomizer.randrange(900), randomizer.randrange(560)
-            radius = randomizer.choice([1, 2, 3])
-            draw.ellipse((x, y, x + radius, y + radius), fill=colors.accent)
-        for index in range(11):
-            center_x, center_y = 450, 285
-            width, height = 100 + 43 * index, 38 + 22 * index
-            draw.ellipse((center_x-width, center_y-height, center_x+width, center_y+height),
-                         outline=colors.foreground, width=2)
-        draw.ellipse((384, 219, 516, 351), fill=colors.accent, outline=colors.foreground, width=6)
+def cover_webp(frame):
     data = BytesIO()
-    image.save(data, format="WEBP", quality=84)
+    with Image.open(BytesIO(frame)) as source:
+        image = source.convert("RGBA" if "A" in source.getbands() else "RGB")
+        image.thumbnail((1200, 1200))
+        image.save(data, format="WEBP", lossless=True)
     return data.getvalue()
 
 
@@ -60,6 +50,54 @@ requestAnimationFrame(function () {
 });
 """
 
+OPENING_JS = b"""
+document.querySelector("#playspark-start").addEventListener("click", function () {
+  parent.postMessage({type: "playspark:starting"}, "*");
+});
+parent.postMessage({type: "playspark:opening"}, "*");
+"""
+
+
+def opening_files(title, instructions):
+    title = escape(title)
+    instructions = escape(instructions.strip())
+    html = f"""<!doctype html>
+<html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>{title}</title>
+<script defer src="start.js"></script>
+<style>
+*{{box-sizing:border-box}}
+body{{margin:0;padding:20px;min-height:100vh;display:grid;place-items:center;
+background:#101421;color:#e8ecf4;font:16px/1.6 system-ui,sans-serif}}
+main{{width:min(100%,560px)}}
+h1{{margin:0 0 12px;font-size:clamp(1.3rem,5vw,2rem);overflow-wrap:anywhere}}
+h2{{margin:0;font-size:1rem;color:#b6c3d8}}
+p{{white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0 24px}}
+a{{display:inline-block;background:#c5fb72;color:#17231b;padding:9px 17px;
+border-radius:8px;font-weight:700;text-decoration:none}}
+a:focus-visible{{outline:2px solid white;outline-offset:4px}}
+</style></head><body>
+<main><h1>{title}</h1><h2>玩法提示</h2><p id="playspark-instructions">{instructions}</p>
+<a id="playspark-start" href="./{PLAY_PAGE}">开始游戏</a></main>
+</body></html>"""
+    return {OPENING_PAGE: html.encode(), "start.js": OPENING_JS}
+
+
+def add_game_help(html: bytes, instructions: str):
+    style = b"""<style>
+#playspark-game-help{position:absolute;top:8px;right:8px;z-index:10;background:#172131;color:#f4f7ff;
+border:1px solid #66758a;border-radius:6px;padding:4px 8px;max-width:min(420px,calc(100% - 36px));
+font:13px/1.55 system-ui,sans-serif;box-shadow:0 2px 12px #0b1220}
+#playspark-game-help summary{cursor:pointer;font-weight:600}
+#playspark-game-help p{white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0 4px;
+max-height:min(45vh,220px);overflow:auto}
+</style>"""
+    help_panel = (f'<details id="playspark-game-help"><summary>玩法提示</summary>'
+                  f'<p>{escape(instructions.strip())}</p></details>').encode()
+    if b"</head>" not in html or b"</body>" not in html:
+        raise ValueError("Unsupported game entry document")
+    return html.replace(b"</head>", style + b"</head>", 1).replace(b"</body>", help_panel + b"</body>", 1)
+
 
 def build(spec, script, files):
     title = escape(spec.title)
@@ -71,5 +109,6 @@ canvas{{max-width:100%;max-height:100vh;object-fit:contain;touch-action:none}}</
 <script defer src="bootstrap.js"></script><script defer src="game.js"></script>
 <script defer src="ready.js"></script></head><body><canvas width="800" height="500"
 aria-label="{title}"></canvas></body></html>'''
-    return {**files, "index.html": html.encode(), "bootstrap.js": BOOTSTRAP,
+    gameplay = add_game_help(html.encode(), spec.instructions)
+    return {**files, **opening_files(spec.title, spec.instructions), PLAY_PAGE: gameplay, "bootstrap.js": BOOTSTRAP,
             "game.js": script.encode(), "ready.js": READY}

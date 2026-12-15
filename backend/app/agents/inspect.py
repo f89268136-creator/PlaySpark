@@ -1,10 +1,10 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
 from urllib.parse import urlsplit
 
 from playwright.sync_api import Error, sync_playwright
 
-from app.runtime.manifest import safe_type
+from app.runtime.manifest import LEGACY_OPENING_PAGE, OPENING_PAGE, PLAY_PAGE, safe_type
 
 
 @dataclass
@@ -12,16 +12,17 @@ class Inspection:
     images: list[bytes]
     errors: list[str]
     audio_events: list[dict]
+    tested_keys: list[str] = field(default_factory=list)
 
 
 class InspectionUnavailable(Exception):
-    """The inspection browser could not be started."""
+    """The inspection browser could not complete the playtest."""
 
 
 def inspect(files, keys, executable=""):
     images, errors = [], []
     audio_events = []
-    page = None
+    tested_keys = []
     try:
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(
@@ -64,18 +65,47 @@ def inspect(files, keys, executable=""):
                     }
                 """)
                 page.on("pageerror", lambda _error: errors.append("JavaScript runtime error"))
-                page.on("response", lambda response: errors.append("Failed game resource") if response.status >= 400 else None)
-                page.goto("http://game.test/index.html", wait_until="load", timeout=8000)
+
+                def resource_failed(request):
+                    url = urlsplit(request.url)
+                    if url.netloc == "game.test" and (
+                        request.resource_type in {"document", "script", "media", "font", "stylesheet"}
+                        or url.path.startswith("/assets/")
+                    ):
+                        errors.append("Failed game resource")
+
+                page.on("requestfailed", resource_failed)
+                entry, gameplay = "index.html", "index.html"
+                if OPENING_PAGE in files:
+                    entry, gameplay = OPENING_PAGE, PLAY_PAGE
+                elif LEGACY_OPENING_PAGE in files:
+                    entry = LEGACY_OPENING_PAGE
+                page.goto(f"http://game.test/{entry}", wait_until="load", timeout=8000)
+                if entry != gameplay:
+                    instructions = page.locator("#playspark-instructions")
+                    if not instructions.is_visible() or not instructions.inner_text().strip():
+                        raise InspectionUnavailable()
+                    page.locator("#playspark-start").click(timeout=4000)
+                    page.wait_for_url(f"http://game.test/{gameplay}", wait_until="load", timeout=8000)
+                page.wait_for_function(
+                    "() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))",
+                    timeout=2500,
+                )
                 images.append(page.screenshot(timeout=4000, animations="disabled"))
                 for key in keys[:5]:
-                    page.keyboard.press(key, delay=80)
+                    try:
+                        page.keyboard.press(key, delay=80)
+                    except Error as error:
+                        if "Unknown key" in str(error):
+                            continue
+                        raise
+                    tested_keys.append(key)
                 page.wait_for_timeout(250)
                 images.append(page.screenshot(timeout=4000, animations="disabled"))
                 audio_events = page.evaluate("window.playsparkAudioEvents || []")
             finally:
                 browser.close()
     except (Error, ValueError):
-        if page is None:
+        if not errors:
             raise InspectionUnavailable() from None
-        errors.append("Game browser inspection failed")
-    return Inspection(images, errors, audio_events)
+    return Inspection(images, errors, audio_events, tested_keys)
