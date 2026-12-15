@@ -72,7 +72,7 @@
 | `result` | 成功时返回 `{ gameId, versionId }`，其余状态为 `null`。 |
 | `failure` | `failed` 或 `rejected` 时返回 `{ code, message, stage }`，其余状态为 `null`。 |
 
-终态响应包含最终步骤，前端收到 `succeeded`、`failed` 或 `rejected` 后停止轮询。输入审核命中红线使用 `CONTENT_POLICY_VIOLATION`，输入审核服务不可用时使用 `CONTENT_REVIEW_UNAVAILABLE`。试玩检验发现的问题写入步骤摘要，返工耗尽且问题仍阻碍交付时以 `QUALITY_CHECK_FAILED` 结束。拒绝和失败任务的 `result` 为 `null`。
+终态响应包含最终步骤，前端收到 `succeeded`、`failed` 或 `rejected` 后停止轮询。输入审核命中红线使用 `CONTENT_POLICY_VIOLATION`，输入审核服务不可用时使用 `CONTENT_REVIEW_UNAVAILABLE`。试玩浏览器无法启动时使用 `INSPECTION_UNAVAILABLE`。试玩检验发现的问题写入步骤摘要，返工耗尽且问题仍阻碍交付时以 `QUALITY_CHECK_FAILED` 结束。拒绝和失败任务的 `result` 为 `null`。
 
 预览只签发通过试玩检验、可读取的自有草稿版本。发布按游戏更新当前公开版本，重复发布同一个版本返回已有发布记录。成功后刷新 Home 的游戏流。
 
@@ -85,4 +85,4 @@
 | `GET /public/{gameId}/{versionId}/{path}` | 校验此版本为当前公开版本，按 manifest 从阿里云 OSS 读取入口或资源。 | Play iframe、Home 和 Play 封面。 |
 | `GET /preview/{ticket}/{versionId}/{path}` | 校验应用签发的短时预览凭证与版本范围，按 manifest 从阿里云 OSS 读取入口或资源。 | Create 预览 iframe。 |
 
-`path` 为 manifest 中允许的相对路径，可包含多级目录。公开版本失效、路径未列在 manifest、预览签名无效或已过期时返回 `404`。预览响应使用 `Cache-Control: private, no-store`。游戏资源网关按游戏与版本记录对象存储访问日志。
+`path` 为 manifest 中允许的相对路径，可包含多级目录。公开版本失效、路径未列在 manifest、预览签名无效或已过期时返回 `404`。公开资源按当前发布版本检查访问权限，携带匹配的 `If-None-Match` 时返回 `304`。预览响应使用 `Cache-Control: private, no-store`。游戏资源网关按游戏与版本记录对象存储访问日志。

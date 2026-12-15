@@ -14,9 +14,14 @@ class Inspection:
     audio_events: list[dict]
 
 
+class InspectionUnavailable(Exception):
+    """The inspection browser could not be started."""
+
+
 def inspect(files, keys, executable=""):
     images, errors = [], []
     audio_events = []
+    page = None
     try:
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(
@@ -70,5 +75,7 @@ def inspect(files, keys, executable=""):
             finally:
                 browser.close()
     except (Error, ValueError):
+        if page is None:
+            raise InspectionUnavailable() from None
         errors.append("Game browser inspection failed")
     return Inspection(images, errors, audio_events)

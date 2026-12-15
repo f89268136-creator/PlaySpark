@@ -1,10 +1,13 @@
+import re
 from time import monotonic
 from typing import Annotated, Literal, TypedDict
+from unicodedata import normalize
 
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
 
 from app.agents.bundle import build, cover, wave_bytes
+from app.agents.inspect import InspectionUnavailable
 
 
 class Review(BaseModel):
@@ -47,6 +50,30 @@ class Quality(BaseModel):
     issue: str
     target: Literal["development", "art", "music", "sound_effects", "animation"]
     suggestion: str
+
+
+def explicit_disabled_options(prompt):
+    text = normalize("NFKC", prompt).casefold()
+    directive = r"(?:^|[\s,.!?:;，。！、])(?:请\s*)?(?:全程\s*)?"
+    negative = r"(?:不要|不需要|不用|无需|不加|关闭|禁用|无)\s*"
+    end = r"(?=$|[\s,.!?:;，。！、])"
+    english = r"\b(?:no|without|disable)\s+(?:any\s+)?"
+    silence = (
+        re.search(directive + r"(?:静音|全静音)" + end, text)
+        or re.search(directive + negative + r"(?:任何声音|所有声音|声音)" + end, text)
+        or re.search(english + r"(?:audio\b|sound\b(?!\s+effects?\b))", text)
+    )
+    disabled = {}
+    for key, chinese, name in (
+        ("musicEnabled", r"(?:背景音乐|音乐|配乐)", r"(?:background\s+)?music"),
+        ("soundEffectsEnabled", "音效", r"sound\s+effects?"),
+        ("animationEnabled", "动画", r"animations?"),
+    ):
+        if re.search(directive + negative + chinese + end, text) or re.search(english + name + r"\b", text):
+            disabled[key] = False
+    if silence:
+        disabled.update(musicEnabled=False, soundEffectsEnabled=False)
+    return disabled
 
 
 def merge_resources(previous, updates):
@@ -99,6 +126,7 @@ def run_workflow(prompt, images, model, inspect, event, save_options=lambda _: N
 
     def planning(_state):
         plan = ask("planning", Plan, {"prompt": prompt}, images)
+        plan = plan.model_copy(update=explicit_disabled_options(prompt))
         save_options(plan.model_dump(include={"musicEnabled", "soundEffectsEnabled", "animationEnabled"}))
         for role, enabled in optional_roles(plan):
             if not enabled:
@@ -137,20 +165,34 @@ def run_workflow(prompt, images, model, inspect, event, save_options=lambda _: N
         return {"files": build(plan, script, state["resources"])}
 
     def quality(state):
-        inspection = inspect(state["files"], state["plan"].testKeys)
-        verdict = ask("quality_review", Quality,
-                      {"prompt": prompt, "plan": state["plan"].model_dump(), "errors": inspection.errors,
-                       "audioEvents": inspection.audio_events},
-                      inspection.images)
-        issue = "试玩时游戏无法正常运行" if inspection.errors else verdict.issue.strip()
+        started = monotonic()
+        event("quality_review", "started", "开始试玩检验", agent="quality_review")
+        try:
+            inspection = inspect(state["files"], state["plan"].testKeys)
+        except InspectionUnavailable:
+            return {"status": "failed", "stage": "quality_review", "error_code": "INSPECTION_UNAVAILABLE",
+                    "error_message": "试玩环境暂不可用，请稍后提交"}
+
+        suggestion = ""
+        if inspection.errors:
+            issue = "试玩时游戏无法正常运行：" + " / ".join(inspection.errors[:3])[:200]
+            target = "development"
+        else:
+            verdict = model.ask("quality_review", Quality,
+                                {"instruction": descriptions["quality_review"], "prompt": prompt,
+                                 "plan": state["plan"].model_dump(), "audioEvents": inspection.audio_events},
+                                inspection.images)
+            issue, target, suggestion = verdict.issue.strip(), verdict.target, verdict.suggestion.strip()
+
+        duration = int((monotonic() - started) * 1000)
         if not issue:
-            if verdict.suggestion:
-                event("quality_review", "succeeded", "玩法建议：" + verdict.suggestion[:240])
+            message = "玩法建议：" + suggestion[:240] if suggestion else "试玩检验通过"
+            event("quality_review", "succeeded", message, agent="quality_review", duration=duration)
             return {"status": "succeeded"}
+        event("quality_review", "failed", "试玩发现影响交付的问题", agent="quality_review", duration=duration)
         if state.get("round", 0) >= 2:
             return {"status": "failed", "stage": "quality_review", "error_code": "QUALITY_CHECK_FAILED",
                     "error_message": "返工后仍有阻碍交付的问题"}
-        target = "development" if inspection.errors else verdict.target
         event("rework", "started", "试玩发现明显问题，重新生成对应部分", advance_round=True)
         return {"round": state.get("round", 0) + 1, "issue": issue, "target": target}
 

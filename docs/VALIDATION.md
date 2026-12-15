@@ -10,6 +10,16 @@
 
 `backend/tests/test_contract.py` 和 `backend/tests/test_workflow.py` 记录接口和工作流验收。`backend/tests/test_browser.py` 记录浏览器链路。设置 README 中的测试环境变量后运行全套测试，实测共 11 项通过。
 
+## 2026-12-15 优化验证
+
+| 范围 | 结果 |
+| --- | --- |
+| 前端 | 浏览器验证搜索与标签组合筛选、刷新后保留筛选状态、清除筛选，以及 390 px 窗口下的首页。生成进度遇到一次 503 后自动恢复。 |
+| 后端 | 同一游戏版本的预热请求只读取一次 manifest。匹配 ETag 时返回 304，测试记录的对象存储读请求为 0。撤下发布后，带旧 ETag 的请求返回 404。 |
+| Agent | 测试覆盖明确禁用配乐、音效或动画、浏览器缺失、可判定的 JavaScript 失败及两轮返工上限。 |
+
+前端生产构建通过。Python 全套测试使用 Edge 和临时 PostgreSQL 测试 schema，20 项通过。浏览器生成测试仍使用受控模型和内存对象存储。
+
 ## 待联调
 
 - 通过 Docker Engine 验证从干净环境构建并启动 Compose 服务。
