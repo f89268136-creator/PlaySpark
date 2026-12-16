@@ -12,7 +12,7 @@ from app.agents.workflow import run_workflow
 from app.core.config import Settings
 from app.core.logging import log
 from app.db.events import append_event, finish_job
-from app.db.models import Asset, GameVersion, GenerationJob, JobAsset, now
+from app.db.models import Asset, GameVersion, GenerationJob, JobAsset, ModelUsage, now
 from app.db.session import Database
 from app.runtime.manifest import pack
 from app.storage.oss import ObjectStorage, StorageUnavailable
@@ -94,6 +94,16 @@ def execute(database, storage, model, inspect_game, job_id, token):
             job = leased(db, job_id, token)
             finish_job(db, job, "failed", job.current_stage, code, message)
 
+    def record_usage(usage):
+        with database.session.begin() as db:
+            db.add(ModelUsage(job_id=job_id, role=usage.role, model=usage.model, input_tokens=usage.input_tokens,
+                              output_tokens=usage.output_tokens, estimated_cost=usage.estimated_cost,
+                              currency=usage.currency))
+        log("worker", "model.usage", jobId=job_id, agentName=usage.role, model=usage.model,
+            result="reported" if usage.input_tokens is not None else "unavailable",
+            inputTokens=usage.input_tokens, outputTokens=usage.output_tokens,
+            estimatedCost=usage.estimated_cost, currency=usage.currency)
+
     stopped = Event()
     heartbeat = Thread(target=keep_lease_alive, args=(database, job_id, token, stopped), daemon=True)
     heartbeat.start()
@@ -106,7 +116,8 @@ def execute(database, storage, model, inspect_game, job_id, token):
             cover_key = db.get(Asset, job.cover_asset_id).object_key if job.cover_asset_id is not None else None
         images = [storage.get(key) for key in image_keys]
         cover_image = storage.get(cover_key) if cover_key is not None else None
-        result = run_workflow(prompt, images, model, inspect_game, event, save_options, cover_image=cover_image)
+        tracked_model = model.with_usage(record_usage) if isinstance(model, Model) else model
+        result = run_workflow(prompt, images, tracked_model, inspect_game, event, save_options, cover_image=cover_image)
         if result["status"] != "succeeded":
             with database.session.begin() as db:
                 finish_job(db, leased(db, job_id, token), result["status"], result["stage"],

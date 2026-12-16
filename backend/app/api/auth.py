@@ -14,6 +14,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as DatabaseSession
 
 from app.api.common import ApiError, check_origin, database
+from app.api.email_verification import CODE_SECONDS, RESEND_SECONDS, consume_code, issue_code
 from app.db.models import Session, User, now
 
 
@@ -28,6 +29,22 @@ DUMMY_HASH = hasher.hash(token_urlsafe(32))
 class Credentials(BaseModel):
     email: EmailStr
     password: str = Field(min_length=8, max_length=256)
+
+
+EmailCode = Annotated[str, Field(pattern=r"^[0-9]{6}$")]
+
+
+class Registration(Credentials):
+    code: EmailCode
+
+
+class EmailCodeRequest(BaseModel):
+    email: EmailStr
+
+
+class EmailCodeSent(BaseModel):
+    expiresInSeconds: int
+    resendAfterSeconds: int
 
 
 class PublicUser(BaseModel):
@@ -75,11 +92,24 @@ def creator(request: Request, db: Db):
 Creator = Annotated[UUID, Depends(creator)]
 
 
+@router.post("/email/verification", status_code=202, response_model=EmailCodeSent, dependencies=[Depends(check_origin)])
+def send_email_verification(payload: EmailCodeRequest, request: Request, db: Db):
+    email = payload.email.lower()
+    if db.scalar(select(User.id).where(User.email_normalized == email)) is not None:
+        raise ApiError(409, "EMAIL_IN_USE", "该邮箱已注册")
+    issue_code(db, email, request.app.state.send_verification_email)
+    return EmailCodeSent(expiresInSeconds=CODE_SECONDS, resendAfterSeconds=RESEND_SECONDS)
+
+
 @router.post("/register", status_code=201, response_model=UserResponse, dependencies=[Depends(check_origin)])
-def register(credentials: Credentials, db: Db):
+def register(credentials: Registration, db: Db):
+    email = credentials.email.lower()
+    if db.scalar(select(User.id).where(User.email_normalized == email)) is not None:
+        raise ApiError(409, "EMAIL_IN_USE", "该邮箱已注册")
+    consume_code(db, email, credentials.code)
     user_id = uuid4()
-    user = User(id=user_id, email_normalized=credentials.email.lower(),
-                password_hash=hasher.hash(credentials.password), display_name=f"玩家 {user_id.hex[:6]}")
+    user = User(id=user_id, email_normalized=email, password_hash=hasher.hash(credentials.password),
+                display_name=f"玩家 {user_id.hex[:6]}", email_verified_at=now())
     db.add(user)
     try:
         db.commit()
@@ -91,12 +121,18 @@ def register(credentials: Credentials, db: Db):
 @router.post("/login", response_model=UserResponse, dependencies=[Depends(check_origin)])
 def login(credentials: Credentials, request: Request, response: Response, db: Db):
     user = db.scalar(select(User).where(User.email_normalized == credentials.email.lower()))
+    password_hash = user.password_hash if user else None
     try:
-        valid = hasher.verify(user.password_hash if user else DUMMY_HASH, credentials.password)
+        valid = hasher.verify(password_hash or DUMMY_HASH, credentials.password)
     except (InvalidHashError, VerifyMismatchError):
         valid = False
-    if not user or not valid:
+    if not password_hash or not valid:
         raise ApiError(401, "INVALID_CREDENTIALS", "邮箱或密码有误")
+    sign_in(user, request, response, db)
+    return {"user": public_user(user)}
+
+
+def sign_in(user, request, response, db):
     signed_in_at = now()
     user.last_login_at = signed_in_at
     old_session = session_for(request, db)
@@ -109,7 +145,6 @@ def login(credentials: Credentials, request: Request, response: Response, db: Db
     response.set_cookie(COOKIE, token, httponly=True, samesite="lax",
                         secure=request.app.state.settings.app_origin.startswith("https://"),
                         max_age=int(LIFETIME.total_seconds()))
-    return {"user": public_user(user)}
 
 
 @router.post("/logout", status_code=204, dependencies=[Depends(check_origin)])

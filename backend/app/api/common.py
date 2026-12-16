@@ -16,6 +16,7 @@ def missing():
 
 
 def error_response(request, status, code, message):
+    request.state.error_code = code
     return JSONResponse({"code": code, "message": message, "requestId": request.state.request_id}, status)
 
 

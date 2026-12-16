@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+from decimal import Decimal
 import json
 
 import httpx
@@ -140,3 +141,70 @@ def test_truncated_stream_rejects_partially_generated_game(monkeypatch):
     with pytest.raises(ModelUnavailable) as caught:
         model.ask("development", Code, {"prompt": "A maze"})
     assert caught.value.code == "MODEL_INVALID_RESPONSE"
+
+
+def test_reports_every_attempt_and_prices_invalid_responses_with_usage(monkeypatch):
+    reports = []
+    responses = iter([503, 200])
+
+    def post(url, **_kwargs):
+        status = next(responses)
+        return httpx.Response(status, request=httpx.Request("POST", url), json={
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": "invalid JSON"}]}],
+            "usage": {"input_tokens": 1_500, "output_tokens": 750},
+        } if status == 200 else {})
+
+    monkeypatch.setattr(httpx, "post", post)
+    model = Model(Settings(model_base_url="https://models.example.com/v1", model_name="test-model",
+                           model_api_key="fixture", model_wire_api="responses",
+                           model_input_price_per_million="2", model_output_price_per_million="8"),
+                  on_usage=reports.append)
+    with pytest.raises(ModelUnavailable, match="Invalid structured"):
+        model.ask("input_review", Review, {"prompt": "A maze"})
+    first, second = reports
+    assert (first.input_tokens, first.output_tokens, first.estimated_cost) == (None, None, None)
+    assert (second.input_tokens, second.output_tokens, second.estimated_cost) == (1500, 750, Decimal("0.009"))
+    assert second.currency == "CNY"
+
+
+def test_stream_records_the_usage_chunk_after_finish(monkeypatch):
+    reports = []
+
+    @contextmanager
+    def stream(method, url, **kwargs):
+        assert kwargs["json"]["stream_options"] == {"include_usage": True}
+        events = [
+            {"choices": [{"delta": {"content": '{"script":"const ready = true;"}'}, "finish_reason": "stop"}]},
+            {"choices": [], "usage": {"prompt_tokens": 82, "completion_tokens": 16}},
+        ]
+        body = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+        yield httpx.Response(200, text=body + "data: [DONE]\n\n", request=httpx.Request(method, url))
+
+    monkeypatch.setattr(httpx, "stream", stream)
+    model = Model(Settings(model_base_url="https://models.example.com/v1", model_name="test-model",
+                           model_api_key="fixture", model_development_stream=True), on_usage=reports.append)
+    assert model.ask("development", Code, {}).script == "const ready = true;"
+    assert (reports[0].input_tokens, reports[0].output_tokens, reports[0].estimated_cost) == (82, 16, None)
+
+
+def test_stream_retries_without_usage_option_when_provider_rejects_it(monkeypatch):
+    reports = []
+    request_options = []
+
+    @contextmanager
+    def stream(method, url, **kwargs):
+        options = kwargs["json"].get("stream_options")
+        request_options.append(options)
+        request = httpx.Request(method, url)
+        if options:
+            yield httpx.Response(400, json={"error": {"param": "stream_options"}}, request=request)
+        else:
+            chunk = {"choices": [{"delta": {"content": '{"script":"const ready = true;"}'}, "finish_reason": "stop"}]}
+            yield httpx.Response(200, text=f"data: {json.dumps(chunk)}\n\n", request=request)
+
+    monkeypatch.setattr(httpx, "stream", stream)
+    model = Model(Settings(model_base_url="https://models.example.com/v1", model_name="test-model",
+                           model_api_key="fixture", model_development_stream=True), on_usage=reports.append)
+    assert model.ask("development", Code, {}).script == "const ready = true;"
+    assert request_options == [{"include_usage": True}, None]
+    assert len(reports) == 2 and all(item.input_tokens is None for item in reports)

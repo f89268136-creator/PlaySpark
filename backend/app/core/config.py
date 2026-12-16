@@ -1,6 +1,7 @@
+from decimal import Decimal
 from typing import Literal
 
-from pydantic import SecretStr
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings
 
 
@@ -20,4 +21,22 @@ class Settings(BaseSettings):
     model_api_key: SecretStr = SecretStr("")
     model_wire_api: Literal["chat_completions", "responses"] = "chat_completions"
     model_development_stream: bool = False
+    creator_daily_job_limit: int = Field(default=10, gt=0)
+    creator_storage_limit_bytes: int = Field(default=256 * 1024 * 1024, gt=0)
+    model_input_price_per_million: Decimal | None = Field(default=None, ge=0, max_digits=16, decimal_places=8)
+    model_output_price_per_million: Decimal | None = Field(default=None, ge=0, max_digits=16, decimal_places=8)
+    model_price_currency: str = Field(default="CNY", pattern=r"^[A-Z]{3}$")
     inspection_browser_executable: str = ""
+    github_oauth_client_id: str = ""
+    github_oauth_client_secret: SecretStr = SecretStr("")
+    smtp_host: str = ""
+    smtp_port: int = Field(default=465, ge=1, le=65535)
+    smtp_from: str = ""
+    smtp_username: str = ""
+    smtp_password: SecretStr = SecretStr("")
+    smtp_use_ssl: bool = True
+
+    @field_validator("model_input_price_per_million", "model_output_price_per_million", mode="before")
+    @classmethod
+    def optional_price(cls, value):
+        return None if value == "" else value

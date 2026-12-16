@@ -131,20 +131,39 @@ def test_creator_to_guest_browser_flow(tmp_path, request):
         origin = f"http://127.0.0.1:{website.getsockname()[1]}"
         runtime_origin = f"http://localhost:{runtime.getsockname()[1]}"
         settings = Settings(database_url=database_url, app_origin=origin, runtime_origin=runtime_origin)
-        api = create_app(settings, database, storage)
+        mailbox = {}
+        api = create_app(settings, database, storage, send_email=lambda email, code: mailbox.update({email: code}))
         api.mount("/assets", StaticFiles(directory=dist / "assets"))
         api.add_api_route("/{path:path}", lambda: FileResponse(dist / "index.html"), include_in_schema=False)
         gateway = create_runtime(settings, database, storage)
         with live(api, website), live(gateway, runtime), sync_playwright() as playwright:
             browser = playwright.chromium.launch(executable_path=executable)
-            page = browser.new_page()
+            page = browser.new_page(reduced_motion="reduce")
             page.goto(origin)
-            expect(page.get_by_role("heading", name="发现游戏")).to_be_visible()
+            expect(page.get_by_role("heading", name="创造你的游戏世界")).to_be_visible()
+            expect(page.get_by_text("把脑海里的世界做成一款能玩的游戏。")).to_be_visible()
             page.set_viewport_size({"width": 390, "height": 844})
+            showcase = page.get_by_role("region", name="精选游戏")
+            featured_game = showcase.get_by_role("link")
+            first_game_link = featured_game.get_attribute("href")
+            first_cover = featured_game.locator("img").get_attribute("src")
+            expect(showcase.get_by_role("button", name="开启自动轮播")).to_be_visible()
+            previous_slide = showcase.get_by_role("button", name="上一款游戏")
+            next_slide = showcase.get_by_role("button", name="下一款游戏")
+            cover_box, previous_box, next_box = (node.bounding_box() for node in (showcase, previous_slide, next_slide))
+            assert cover_box and previous_box and next_box
+            assert previous_box["x"] - cover_box["x"] < 24
+            assert cover_box["x"] + cover_box["width"] - next_box["x"] - next_box["width"] < 24
+            assert abs(previous_box["y"] - next_box["y"]) < 1
+            next_slide.click()
+            expect(featured_game).not_to_have_attribute("href", first_game_link)
+            expect(featured_game.locator("img")).not_to_have_attribute("src", first_cover)
+            previous_slide.click()
+            expect(featured_game).to_have_attribute("href", first_game_link)
             library = page.get_by_role("region", name="已发布游戏")
             search = page.get_by_role("searchbox", name="搜索游戏")
-            expect(library.get_by_role("link")).to_have_count(2)
             cards = library.locator(".game-card")
+            expect(cards).to_have_count(2)
             sizes = """cards => cards.map(card => {
                 const { width, height } = card.getBoundingClientRect();
                 return [width, height];
@@ -159,21 +178,39 @@ def test_creator_to_guest_browser_flow(tmp_path, request):
             assert orbit_card.locator(".game-card-description").evaluate(
                 "description => description.scrollHeight > description.clientHeight"
             )
-            page.get_by_role("button", name="解谜", exact=True).click()
-            expect(library.get_by_role("link")).to_have_count(1)
+            tag_filters = library.get_by_role("group", name="按标签筛选")
+            assert tag_filters.evaluate("el => el.scrollWidth > el.clientWidth")
+            assert tag_filters.get_by_role("button").evaluate_all(
+                "buttons => new Set(buttons.map(button => button.offsetTop)).size === 1"
+            )
+            tag_filters.get_by_role("button").last.scroll_into_view_if_needed()
+            assert tag_filters.evaluate("el => el.scrollLeft > 0")
+            tag_filters.get_by_role("button", name="解谜", exact=True).click()
+            expect(cards).to_have_count(1)
             expect(library.get_by_role("heading", name="回声接力")).to_be_visible()
             page.reload()
             expect(page.get_by_role("button", name="解谜", exact=True)).to_have_attribute("aria-pressed", "true")
             search.fill("轨道")
             expect(library.get_by_text("没有找到匹配的游戏")).to_be_visible()
             page.get_by_role("button", name="清除筛选").click()
-            expect(library.get_by_role("link")).to_have_count(2)
+            expect(cards).to_have_count(2)
             assert page.evaluate("document.documentElement.scrollWidth") == 390
             page.set_viewport_size({"width": 1280, "height": 720})
             first, second = cards.evaluate_all(sizes)
             assert all(abs(a - b) < 1 for a, b in zip(first, second, strict=True))
-            page.get_by_role("link", name=re.compile("轨道拾星")).last.click()
+            page.get_by_role("link", name="查看详情：轨道拾星").click()
             expect(page.get_by_role("heading", name="轨道拾星")).to_be_visible()
+            expect(page.locator(".game-detail-copy")).to_contain_text(long_description)
+            expect(page.get_by_role("button", name="点赞", exact=True)).to_be_visible()
+            page.get_by_role("link", name="开始游玩").click()
+            expect(page.get_by_role("heading", name="轨道拾星")).to_be_visible()
+            expect(page.get_by_role("button", name="点赞", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="收藏", exact=True)).to_be_visible()
+            play_url = page.url
+            page.get_by_role("button", name="点赞", exact=True).click()
+            expect(page.get_by_role("heading", name="登录游念")).to_be_visible()
+            page.go_back()
+            expect(page).to_have_url(play_url)
             expect(page.locator(".game-details")).to_contain_text(long_description)
             expect(page.locator(".game-details").get_by_text("探索", exact=True)).to_be_visible()
             game_frame = page.frame_locator("iframe")
@@ -184,6 +221,8 @@ def test_creator_to_guest_browser_flow(tmp_path, request):
             expect(game_frame.locator("canvas")).to_be_visible()
             expect(page.get_by_text("正在启动游戏…")).not_to_be_visible()
             expect(page.get_by_role("alert")).to_have_count(0)
+            page.get_by_role("link", name="所有游戏").click()
+            expect(page.get_by_role("heading", name="轨道拾星").locator("xpath=ancestor::article")).to_contain_text("1 次游玩")
 
             page.get_by_role("link", name="创意工坊").first.click()
             expect(page.get_by_role("heading", name="登录游念")).to_be_visible()
@@ -191,15 +230,39 @@ def test_creator_to_guest_browser_flow(tmp_path, request):
             email = f"demo{os.urandom(4).hex()}@example.com"
             for action in ("注册", "登录"):
                 expect(page.get_by_role("heading", name=f"{action}游念")).to_be_visible()
-                page.get_by_label("邮箱").fill(email)
+                page.get_by_label("邮箱", exact=True).fill(email)
                 page.get_by_label("密码").fill("local-testing-password")
+                if action == "注册":
+                    with page.expect_response(f"{origin}/api/v1/auth/email/verification") as sent:
+                        page.get_by_role("button", name="发送验证码").click()
+                    assert sent.value.status == 202
+                    page.get_by_label("邮箱验证码").fill(mailbox[email])
+                else:
+                    expect(page.get_by_label("邮箱验证码")).to_have_count(0)
                 page.get_by_role("button", name=action, exact=True).click()
             expect(page.get_by_role("heading", name="设置用户名")).to_be_visible()
             page.get_by_label("用户名").fill("星空创作者")
             page.get_by_role("button", name="保存用户名").click()
             expect(page.get_by_role("heading", name="创意工坊")).to_be_visible()
+            page.get_by_role("link", name="发现", exact=True).click()
+            orbit_card.get_by_role("button", name="点赞", exact=True).click()
+            expect(orbit_card.get_by_role("button", name="已点赞")).to_have_attribute("aria-pressed", "true")
+            orbit_card.get_by_role("link", name="游玩 轨道拾星", exact=True).click()
+            expect(page.get_by_role("button", name="已点赞")).to_have_attribute("aria-pressed", "true")
+            page.get_by_role("button", name="收藏", exact=True).click()
+            expect(page.get_by_role("button", name="已收藏")).to_have_attribute("aria-pressed", "true")
+            page.reload()
+            expect(page.get_by_role("button", name="已收藏")).to_have_attribute("aria-pressed", "true")
+            page.get_by_role("link", name="所有游戏").click()
+            page.get_by_role("button", name="我的收藏").click()
+            expect(page.get_by_role("region", name="已发布游戏").locator(".game-card")).to_have_count(1)
+            expect(page.get_by_role("heading", name="轨道拾星")).to_be_visible()
+            page.get_by_role("navigation", name="主导航").get_by_role("link", name="创意工坊").click()
             library = page.get_by_role("region", name="我的作品")
             expect(library.get_by_text("暂无作品")).to_be_visible()
+            creator_usage = page.get_by_role("region", name="资源与成本")
+            expect(creator_usage).to_contain_text("0 / 10")
+            expect(creator_usage).to_contain_text("0 MiB / 256 MiB")
 
             reference = BytesIO()
             Image.new("RGB", (24, 24), "#7655b2").save(reference, format="PNG")
@@ -258,6 +321,13 @@ def test_creator_to_guest_browser_flow(tmp_path, request):
             expect(progress.get_by_role("status")).to_contain_text("已完成")
             expect(progress.get_by_role("status")).to_contain_text("游戏包就绪")
             expect(progress.get_by_text("游戏已就绪", exact=True)).to_be_visible()
+            expect(creator_usage).to_contain_text("1 / 10")
+            expect(progress.get_by_text("本次任务用量")).to_be_visible()
+            progress.get_by_label("按 Agent 筛选").select_option("development")
+            expect(progress.locator(".timeline li")).to_have_count(2)
+            expect(progress.locator(".timeline")).to_contain_text("ms")
+            expect(progress.get_by_text("任务已提交", exact=True)).to_be_hidden()
+            progress.get_by_label("按 Agent 筛选").select_option("")
             snapshots = "**/api/v1/create/jobs/" + str(job_id)
             page.route(snapshots, lambda route: route.fulfill(
                 status=503, json={"code": "SERVICE_UNAVAILABLE", "message": "暂时无法读取任务"},
@@ -308,7 +378,7 @@ def test_creator_to_guest_browser_flow(tmp_path, request):
             page.get_by_role("button", name="退出").click()
             expect(page.get_by_role("link", name="登录")).to_be_visible()
             page.goto(origin)
-            page.get_by_role("link", name=re.compile("Neon Maze")).last.click()
+            page.get_by_role("region", name="已发布游戏").get_by_role("link", name="游玩 Neon Maze", exact=True).click()
             expect(page.get_by_role("heading", name="Neon Maze")).to_be_visible()
             expect(game_frame.get_by_role("heading", name="玩法提示")).to_be_visible()
             expect(game_frame.get_by_text("Press Enter", exact=True)).to_be_visible()

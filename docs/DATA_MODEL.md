@@ -1,4 +1,4 @@
-# P0 数据模型
+# PlaySpark 数据模型
 
 PostgreSQL 保存账号、会话、任务、游戏版本和发布状态。私有阿里云 OSS Bucket 保存图片、游戏包和资源文件。数据库保存 OSS 对象键和元数据，API 按访问权限生成游戏资源网关的 URL。业务接口见 [API.md](API.md)。
 
@@ -13,10 +13,16 @@ erDiagram
     GENERATION_JOBS ||--o{ JOB_ASSETS : references
     ASSETS ||--o{ JOB_ASSETS : attached_to
     GENERATION_JOBS ||--o{ JOB_EVENTS : records
+    GENERATION_JOBS ||--o{ GENERATION_MODEL_USAGE : meters
     GAMES ||--o{ GAME_VERSIONS : contains
     GENERATION_JOBS o|--o| GAME_VERSIONS : produces
     GAMES ||--o| GAME_PUBLICATIONS : publishes
     GAME_VERSIONS ||--o| GAME_PUBLICATIONS : current_version
+    USERS ||--o{ GAME_REACTIONS : sets
+    GAMES ||--o{ GAME_REACTIONS : receives
+    GAME_VERSIONS ||--o{ GAME_PLAYS : counts
+    USERS ||--o{ OAUTH_ACCOUNTS : links
+    SESSIONS o|--o{ OAUTH_FLOWS : authorizes
 ```
 
 公开读取从 `game_publications` 进入。创作读取从会话定位用户，再按游戏或素材的所有者查找任务、版本和图片。一个游戏可以有多个版本，当前对外可见的版本最多一个。
@@ -72,6 +78,23 @@ erDiagram
 
 游戏文件和图片正文保存在阿里云 OSS。OSS 访问凭证由运行环境提供。Play 加载事件写入结构化服务日志，P0 通过游戏与版本 ID 关联排障。
 
-## 5. P1 OAuth 数据设计
+## 5. P1 游戏互动与 GitHub 登录
 
-Google 和 GitHub 账号绑定沿用技术方案中的 `oauth_accounts` 设计。字段包括 `user_id`、`provider`、`provider_user_id` 和 `created_at`，`(provider, provider_user_id)` 唯一。P1 接入时再迁移该表，并允许纯 OAuth 账号的 `password_hash` 为空。回调与绑定策略见 [技术设计](TECHNICAL_DESIGN.md#google-与-github-oauth)。
+| 表 | 作用与约束 |
+| --- | --- |
+| `game_reactions` | `(game_id, kind, user_id)` 为主键，每个账号对单款游戏拥有一种点赞状态和一种收藏状态。列表只展示当前仍公开的收藏。 |
+| `game_plays` | `(game_id, attempt_id)` 为主键，通过 `(game_id, version_id)` 关联当时游玩的版本。同一游玩尝试只记一次，计数跨版本累计。 |
+| `oauth_accounts` | `(provider, provider_user_id)` 为主键，绑定到唯一的本地 `user_id`。GitHub 使用其数字账号 ID。纯 OAuth 账号的 `users.password_hash` 为空。 |
+| `oauth_flows` | 保存一次性状态摘要、浏览器流程摘要、PKCE 校验值、回跳地址、过期和消费时间。绑定时还关联发起绑定的会话 ID。 |
+
+迁移 `0005` 和 `0006` 增加这些表。第三方授权与绑定策略见 [登录接口设计](AUTH_API_DESIGN.md)。
+
+## 6. P1 资源配额与模型用量
+
+- 每日生成次数按 `generation_jobs.owner_id` 和 `created_at` 汇总，北京时间每日零点重置。幂等重放沿用既有任务。上传配额按 `assets.owner_id` 汇总已保存的转码图片字节数。写入前锁定账号行，避免同一用户并发提交越过同一配额。
+- 迁移 `0007` 新增 `generation_model_usage`，以 `job_id` 关联任务，逐次保存模型名、Agent 角色、上报时间和可用的输入输出 token。收到完整 token 且配置输入输出单价时保存估算金额和币种。调用失败、重试和模型拒绝输出均按实际请求记录，可用数据用于展示部分估算。
+- 单任务用量按 `job_id` 汇总，今日用量按当前账号及上报时间汇总。价格变更应用于之后的调用。图片从创作表单移除后，已保存的 OSS 图片仍计入资源配额。
+
+## 7. 邮箱验证码
+
+迁移 `0008` 为 `users` 增加 `email_verified_at`，并新增 `email_verifications`。验证记录按规范化邮箱保存验证码哈希、发送时间、过期时间和错误次数。注册成功时在同一个事务中消费验证码、创建账号并记录验证时间。已有邮箱账号允许该字段为空，按邮箱与密码登录。

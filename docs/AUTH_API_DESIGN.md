@@ -1,17 +1,20 @@
 # PlaySpark 登录接口设计
 
-邮箱注册、登录、会话查询和退出已实现。Google 与 GitHub 共用下文的第三方登录和账号绑定流程。Demo 阶段交付两家提供方的接口设计，实际接入属于 P1。[现有 Auth 接口](API.md#3-auth-账号与会话) · [产品需求](PRD.md#auth-登录与注册)
+邮箱注册使用一次性验证码确认邮箱归属，注册后使用邮箱和密码登录。P1 已实现 GitHub 授权登录及主动绑定，由部署者配置 OAuth App 后启用。Google 保留设计。[现有 Auth 接口](API.md#3-auth-账号与会话) · [产品需求](PRD.md#auth-登录与注册)
 
 ## 1. 现有邮箱登录与会话
 
 | 方法与路径 | 请求 | 成功结果 | 主要错误 |
 | --- | --- | --- | --- |
-| `POST /api/v1/auth/register` | JSON `{ email, password }` | `201` 和 `{ user }`。前端进入登录页。 | `409 EMAIL_IN_USE` |
+| `POST /api/v1/auth/email/verification` | JSON `{ email }` | `202`，通过部署者配置的 SMTP 发送注册验证码，返回有效期和重发间隔。 | `409 EMAIL_IN_USE`、`429 EMAIL_CODE_RATE_LIMITED`、`503 EMAIL_DELIVERY_UNAVAILABLE` |
+| `POST /api/v1/auth/register` | JSON `{ email, password, code }` | `201` 和 `{ user }`。校验验证码并创建账号，前端进入登录页。 | `409 EMAIL_IN_USE`、`422 EMAIL_CODE_INVALID` |
 | `POST /api/v1/auth/login` | JSON `{ email, password }` | `200` 和 `{ user }`，设置 `playspark_session` Cookie。 | `401 INVALID_CREDENTIALS` |
 | `GET /api/v1/auth/session` | 可选会话 Cookie | `200` 和 `{ authenticated, user }`。会话失效时返回 `false` 和 `null`。 | — |
 | `POST /api/v1/auth/logout` | 会话 Cookie | `204`。撤销当前会话并清除 Cookie。 | `401 AUTH_REQUIRED` |
 
 第三方登录成功后复用现有 `sessions` 表和 `playspark_session` Cookie，并更新 `users.last_login_at`。Cookie 使用 `HttpOnly`、`SameSite=Lax`，HTTPS 环境启用 `Secure`。浏览器刷新后通过 `/auth/session` 恢复登录，Create 按该会话判定访问权限。[会话实现](../backend/app/api/auth.py)
+
+验证码为 6 位数字，10 分钟有效，60 秒后可重发，输错 5 次需要获取新验证码。重发后使用新验证码，注册成功后消费验证码并记录验证时间。验证只发生在新账号注册流程。部署配置见 [README](../README.md)。
 
 ## 2. Google 与 GitHub 接口
 
@@ -23,7 +26,7 @@
 | `POST /api/v1/auth/oauth/{provider}/link/start` | 已登录用户在账号设置中选择绑定。携带会话 Cookie，并通过同源检查。 | `200` 和 `{ authorizationUrl }`，设置短期授权流程 Cookie。前端将浏览器导航到该地址。 |
 | `GET /api/v1/auth/oauth/{provider}/callback` | 提供方将浏览器带回。成功时传 `code`、`state`，授权失败时传 `error`、`state`。 | `303` 跳回站内。登录成功时设置 PlaySpark 会话，绑定成功时回到账号设置。失败时在预先指定的站内页面显示对应错误。 |
 
-`returnTo` 使用站内路径白名单，允许 `/` 和 Create 路径及其受支持的 `jobId` 参数。登录回调从服务端保存的授权记录读取目标，缺省时回首页。绑定固定回到账号设置。账号设置的绑定入口是显式操作，绑定与登录共用回调，通过授权记录中的 `intent` 区分。
+`returnTo` 使用站内路径白名单，允许首页、我的收藏、游戏详情和 Create 路径及其受支持的 `jobId` 参数。登录回调从服务端保存的授权记录读取目标，缺省时回首页。绑定固定回到账号设置，GitHub 通过授权记录中的发起会话 ID 区分绑定与登录。应用按 `GET /api/v1/auth/oauth/providers` 的结果显示已启用的入口。
 
 ```mermaid
 sequenceDiagram

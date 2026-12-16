@@ -2,8 +2,8 @@ from datetime import datetime, UTC
 from uuid import uuid4
 
 from sqlalchemy import (
-    CheckConstraint, DateTime, ForeignKey, ForeignKeyConstraint, Index, Integer,
-    JSON, String, Text, UniqueConstraint, Uuid, text,
+    BigInteger, CheckConstraint, DateTime, ForeignKey, ForeignKeyConstraint, Index, Integer,
+    JSON, Numeric, String, Text, UniqueConstraint, Uuid, text,
 )
 from sqlalchemy.orm import DeclarativeBase, mapped_column
 
@@ -33,11 +33,21 @@ class User(Base):
     __table_args__ = (UniqueConstraint("username_normalized", name="uq_users_username_normalized"),)
     id = uuid_id()
     email_normalized = mapped_column(String(320), nullable=False, unique=True)
-    password_hash = mapped_column(String(255), nullable=False)
+    password_hash = mapped_column(String(255))
     display_name = mapped_column(String(80), nullable=False)
     username_normalized = mapped_column(String(80))
     created_at = created_at()
     last_login_at = mapped_column(DateTime(timezone=True))
+    email_verified_at = mapped_column(DateTime(timezone=True))
+
+
+class EmailVerification(Base):
+    __tablename__ = "email_verifications"
+    email_normalized = mapped_column(String(320), primary_key=True)
+    code_hash = mapped_column(String(255), nullable=False)
+    sent_at = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at = mapped_column(DateTime(timezone=True), nullable=False)
+    failed_attempts = mapped_column(Integer, nullable=False)
 
 
 class Session(Base):
@@ -50,8 +60,29 @@ class Session(Base):
     revoked_at = mapped_column(DateTime(timezone=True))
 
 
+class OAuthAccount(Base):
+    __tablename__ = "oauth_accounts"
+    provider = mapped_column(String(16), primary_key=True)
+    provider_user_id = mapped_column(String(64), primary_key=True)
+    user_id = mapped_column(ForeignKey("users.id"), nullable=False)
+    created_at = created_at()
+
+
+class OAuthFlow(Base):
+    __tablename__ = "oauth_flows"
+    state_hash = mapped_column(String(64), primary_key=True)
+    browser_hash = mapped_column(String(64), nullable=False)
+    provider = mapped_column(String(16), nullable=False)
+    return_to = mapped_column(String(256), nullable=False)
+    code_verifier = mapped_column(String(128), nullable=False)
+    session_id = mapped_column(ForeignKey("sessions.id"))
+    expires_at = mapped_column(DateTime(timezone=True), nullable=False)
+    consumed_at = mapped_column(DateTime(timezone=True))
+
+
 class Asset(Base):
     __tablename__ = "assets"
+    __table_args__ = (Index("ix_assets_owner_id", "owner_id"),)
     id = uuid_id()
     owner_id = mapped_column(ForeignKey("users.id"), nullable=False)
     object_key = mapped_column(String(512), nullable=False, unique=True)
@@ -129,6 +160,20 @@ class JobEvent(Base):
     error_code = mapped_column(String(64))
 
 
+class ModelUsage(Base):
+    __tablename__ = "generation_model_usage"
+    __table_args__ = (Index("ix_model_usage_job_created", "job_id", "created_at"),)
+    id = uuid_id()
+    job_id = mapped_column(ForeignKey("generation_jobs.id"), nullable=False)
+    role = mapped_column(String(64), nullable=False)
+    model = mapped_column(Text, nullable=False)
+    input_tokens = mapped_column(BigInteger)
+    output_tokens = mapped_column(BigInteger)
+    estimated_cost = mapped_column(Numeric(30, 12))
+    currency = mapped_column(String(3))
+    created_at = created_at()
+
+
 class GameVersion(Base):
     __tablename__ = "game_versions"
     __table_args__ = (
@@ -160,3 +205,23 @@ class GamePublication(Base):
     game_id = mapped_column(ForeignKey("games.id"), primary_key=True)
     version_id = mapped_column(Uuid, nullable=False)
     published_at = created_at()
+
+
+class GameReaction(Base):
+    __tablename__ = "game_reactions"
+    __table_args__ = (
+        CheckConstraint("kind IN ('like', 'favorite')"),
+        Index("ix_game_reactions_user_kind", "user_id", "kind", "game_id"),
+    )
+    game_id = mapped_column(ForeignKey("games.id"), primary_key=True)
+    kind = mapped_column(String(8), primary_key=True)
+    user_id = mapped_column(ForeignKey("users.id"), primary_key=True)
+
+
+class GamePlay(Base):
+    __tablename__ = "game_plays"
+    __table_args__ = (ForeignKeyConstraint(["game_id", "version_id"], ["game_versions.game_id", "game_versions.id"]),)
+    game_id = mapped_column(Uuid, primary_key=True)
+    attempt_id = mapped_column(Uuid, primary_key=True)
+    version_id = mapped_column(Uuid, nullable=False)
+    created_at = created_at()

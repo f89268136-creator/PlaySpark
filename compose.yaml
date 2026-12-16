@@ -1,9 +1,18 @@
+x-browser-origins: &browser-origins
+  APP_ORIGIN: ${APP_ORIGIN:-http://app.localhost:8080}
+  RUNTIME_ORIGIN: ${RUNTIME_ORIGIN:-http://games.localhost:8080}
+x-service-logging: &service-logging
+  driver: local
 x-backend: &backend
-  build: ./backend
+  build:
+    context: ./backend
+    args:
+      DOCKER_OFFICIAL_IMAGE_PREFIX: ${DOCKER_OFFICIAL_IMAGE_PREFIX:-public.ecr.aws/docker/library}
+  logging: *service-logging
   environment: &backend-environment
+    <<: *browser-origins
+    PLAYSPARK_LOG_FORMAT: ${PLAYSPARK_LOG_FORMAT:-text}
     DATABASE_URL: postgresql+psycopg://playspark:${POSTGRES_PASSWORD:-local-development}@db/playspark
-    APP_ORIGIN: ${APP_ORIGIN:-http://app.localhost:8080}
-    RUNTIME_ORIGIN: ${RUNTIME_ORIGIN:-http://games.localhost:8080}
     PREVIEW_SECRET: ${PREVIEW_SECRET:-development-local-preview-key}
     OSS_REGION: ${OSS_REGION:-}
     OSS_ENDPOINT: ${OSS_ENDPOINT:-}
@@ -14,7 +23,7 @@ x-worker-oss: &worker-oss
   OSS_SECURITY_TOKEN: ${OSS_WORKER_SECURITY_TOKEN:-${OSS_SECURITY_TOKEN:-}}
 services:
   db:
-    image: postgres:16
+    image: ${DOCKER_OFFICIAL_IMAGE_PREFIX:-public.ecr.aws/docker/library}/postgres:16
     environment:
       POSTGRES_USER: playspark
       POSTGRES_DB: playspark
@@ -37,6 +46,16 @@ services:
     <<: *backend
     environment:
       <<: *backend-environment
+      GITHUB_OAUTH_CLIENT_ID: ${GITHUB_OAUTH_CLIENT_ID:-}
+      GITHUB_OAUTH_CLIENT_SECRET: ${GITHUB_OAUTH_CLIENT_SECRET:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-465}
+      SMTP_FROM: ${SMTP_FROM:-}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_USE_SSL: ${SMTP_USE_SSL:-true}
+      CREATOR_DAILY_JOB_LIMIT: ${CREATOR_DAILY_JOB_LIMIT:-10}
+      CREATOR_STORAGE_LIMIT_BYTES: ${CREATOR_STORAGE_LIMIT_BYTES:-268435456}
       OSS_ACCESS_KEY_ID: ${OSS_API_ACCESS_KEY_ID:-${OSS_ACCESS_KEY_ID:-}}
       OSS_ACCESS_KEY_SECRET: ${OSS_API_ACCESS_KEY_SECRET:-${OSS_ACCESS_KEY_SECRET:-}}
       OSS_SECURITY_TOKEN: ${OSS_API_SECURITY_TOKEN:-${OSS_SECURITY_TOKEN:-}}
@@ -53,6 +72,9 @@ services:
       MODEL_API_KEY: ${MODEL_API_KEY:-}
       MODEL_WIRE_API: ${MODEL_WIRE_API:-chat_completions}
       MODEL_DEVELOPMENT_STREAM: ${MODEL_DEVELOPMENT_STREAM:-false}
+      MODEL_PRICE_CURRENCY: ${MODEL_PRICE_CURRENCY:-CNY}
+      MODEL_INPUT_PRICE_PER_MILLION: ${MODEL_INPUT_PRICE_PER_MILLION:-}
+      MODEL_OUTPUT_PRICE_PER_MILLION: ${MODEL_OUTPUT_PRICE_PER_MILLION:-}
     depends_on:
       initialize:
         condition: service_completed_successfully
@@ -72,7 +94,19 @@ services:
     build:
       context: .
       dockerfile: deploy/Dockerfile.web
+      args:
+        DOCKER_OFFICIAL_IMAGE_PREFIX: ${DOCKER_OFFICIAL_IMAGE_PREFIX:-public.ecr.aws/docker/library}
+    logging: *service-logging
+    environment:
+      <<: *browser-origins
+      WEB_HTTP_PORT: ${WEB_HTTP_PORT:-8080}
+      WEB_HTTPS_PORT: ${WEB_HTTPS_PORT:-8443}
     depends_on: [api, runtime]
-    ports: ["8080:8080"]
+    ports:
+      - "${WEB_HTTP_PORT:-8080}:${WEB_HTTP_PORT:-8080}"
+      - "${WEB_HTTPS_PORT:-8443}:${WEB_HTTPS_PORT:-8443}"
+    volumes:
+      - caddy_data:/data
 volumes:
   postgres:
+  caddy_data:

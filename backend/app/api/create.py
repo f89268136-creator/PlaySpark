@@ -16,6 +16,10 @@ from app.api.common import ApiError, check_origin, missing
 from app.core.logging import log
 from app.db.events import append_event, finish_job
 from app.db.models import Asset, Game, GamePublication, GameVersion, GenerationJob, JobAsset, JobEvent, as_utc, now
+from app.db.usage import (
+    CreatorUsage, Quota, UsageSummary, daily_window, image_storage_bytes, lock_creator_quota,
+    submitted_jobs, summarize_model_usage,
+)
 from app.runtime.manifest import Manifest
 from app.runtime.tickets import issue
 from app.storage.oss import ObjectMissing
@@ -89,6 +93,8 @@ class EventResult(BaseModel):
     message: str
     occurredAt: datetime
     reworkRound: int
+    durationMs: int | None
+    errorCode: str | None
 
 
 class JobSnapshot(JobAccepted):
@@ -96,6 +102,7 @@ class JobSnapshot(JobAccepted):
     events: list[EventResult]
     result: GameResult | None
     failure: JobFailure | None
+    modelUsage: UsageSummary
 
 
 class PreviewResult(BaseModel):
@@ -110,6 +117,18 @@ class PublicationRequest(BaseModel):
 
 class PublicationResult(GameResult):
     publishedAt: datetime
+
+
+@router.get("/usage", response_model=CreatorUsage)
+def usage(request: Request, owner: Creator, db: Db):
+    settings = request.app.state.settings
+    start, end = daily_window()
+    return CreatorUsage(
+        dailyJobs=Quota(used=submitted_jobs(db, owner, start, end), limit=settings.creator_daily_job_limit),
+        storageBytes=Quota(used=image_storage_bytes(db, owner), limit=settings.creator_storage_limit_bytes),
+        resetsAt=end,
+        modelUsage=summarize_model_usage(db, creator_id=owner, start=start, end=end),
+    )
 
 
 @router.post("/assets/images", status_code=201, response_model=ImageResult, dependencies=write)
@@ -130,6 +149,9 @@ def upload(file: UploadFile, request: Request, owner: Creator, db: Db):
     data = clean.getvalue()
     if len(data) > 12_000_000:
         raise ApiError(413, "IMAGE_TOO_LARGE", "转换后的图片过大")
+    lock_creator_quota(db, owner)
+    if image_storage_bytes(db, owner) + len(data) > request.app.state.settings.creator_storage_limit_bytes:
+        raise ApiError(409, "STORAGE_QUOTA_EXCEEDED", "图片存储空间不足，无法上传这张图片")
     asset_id = uuid4()
     key = f"uploads/{owner}/{asset_id}/source"
     request.app.state.storage.put(key, data, "image/png")
@@ -140,7 +162,7 @@ def upload(file: UploadFile, request: Request, owner: Creator, db: Db):
 
 
 @router.post("/jobs", status_code=202, response_model=JobAccepted, dependencies=write)
-def create_job(payload: JobRequest, owner: Creator, db: Db,
+def create_job(payload: JobRequest, request: Request, owner: Creator, db: Db,
                key: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=128)]):
     digest = sha256(payload.model_dump_json(exclude_none=True).encode()).hexdigest()
     query = select(GenerationJob).where(GenerationJob.owner_id == owner, GenerationJob.idempotency_key == key)
@@ -153,8 +175,13 @@ def create_job(payload: JobRequest, owner: Creator, db: Db,
             raise ApiError(409, "IDEMPOTENCY_CONFLICT", "该次提交的内容已变更")
         return prior
 
+    lock_creator_quota(db, owner)
     job = current()
     if job is None:
+        submitted_at = now()
+        start, end = daily_window(submitted_at)
+        if submitted_jobs(db, owner, start, end) >= request.app.state.settings.creator_daily_job_limit:
+            raise ApiError(429, "JOB_QUOTA_EXCEEDED", "今日生成次数已用完，配额将在北京时间零点重置")
         asset_ids = set(payload.imageAssetIds)
         if payload.coverAssetId is not None:
             asset_ids.add(payload.coverAssetId)
@@ -166,7 +193,8 @@ def create_job(payload: JobRequest, owner: Creator, db: Db,
         db.add(game)
         db.flush()
         job = GenerationJob(owner_id=owner, game_id=game.id, prompt=payload.prompt,
-                            idempotency_key=key, request_hash=digest, cover_asset_id=payload.coverAssetId)
+                            idempotency_key=key, request_hash=digest, cover_asset_id=payload.coverAssetId,
+                            created_at=submitted_at)
         db.add(job)
         try:
             db.flush()
@@ -193,9 +221,11 @@ def snapshot(jobId: UUID, owner: Creator, db: Db):
     result = GameResult(gameId=job.game_id, versionId=job.planned_version_id) if job.status == "succeeded" else None
     failure = JobFailure(code=job.error_code, message=job.error_message, stage=job.current_stage) if job.error_code else None
     return JobSnapshot(jobId=job.id, status=job.status, currentStage=job.current_stage,
+                       modelUsage=summarize_model_usage(db, job_id=job.id),
                        result=result, failure=failure, events=[EventResult(
                            seq=e.seq, agentName=e.agent_name, stage=e.stage, outcome=e.outcome,
                            message=e.message, occurredAt=as_utc(e.occurred_at), reworkRound=e.rework_round,
+                           durationMs=e.duration_ms, errorCode=e.error_code,
                        ) for e in events])
 
 

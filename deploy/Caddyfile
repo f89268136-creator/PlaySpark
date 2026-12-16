@@ -1,4 +1,44 @@
-http://app.localhost:8080 {
+{
+	http_port {$WEB_HTTP_PORT:8080}
+	https_port {$WEB_HTTPS_PORT:8443}
+	log {
+		format filter {
+			wrap console {
+				time_format iso8601
+			}
+			fields {
+				request delete
+				resp_headers delete
+			}
+		}
+	}
+}
+
+{$APP_ORIGIN:http://app.localhost:8080} {
+	log {
+		format filter {
+			wrap console {
+				time_format iso8601
+			}
+			fields {
+				request delete
+				resp_headers delete
+				bytes_read delete
+				size delete
+				user_id delete
+			}
+		}
+	}
+	@api path /api/* /openapi.json
+	@assets path /assets/*
+	log_append event 前端请求
+	log_append method {http.request.method}
+	log_append requestId {http.response.header.X-Request-ID}
+	log_append @api route 接口
+	log_append @assets route 静态资源
+	@page not path /api/* /openapi.json /assets/*
+	log_append @page route 页面
+
 	handle /api/* {
 		reverse_proxy api:8000
 	}
@@ -12,6 +52,6 @@ http://app.localhost:8080 {
 	}
 }
 
-http://games.localhost:8080 {
+{$RUNTIME_ORIGIN:http://games.localhost:8080} {
 	reverse_proxy runtime:8000
 }

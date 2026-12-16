@@ -1,4 +1,4 @@
-# P0 接口文档
+# PlaySpark 接口文档
 
 接口按 Auth、Home、Play 和 Create 分组，统一使用 `/api/v1` 前缀。每个接口路径对应一个调用目的。游戏文件由独立的游戏资源网关提供。产品范围与数据约束见 [PRD.md](PRD.md) 和 [DATA_MODEL.md](DATA_MODEL.md)。
 
@@ -23,7 +23,8 @@
 
 | 方法与路径 | 页面调用 | 输入 | 成功响应 | 主要错误 |
 | --- | --- | --- | --- | --- |
-| `POST /api/v1/auth/register` | 注册表单提交 | `email`、`password` | `201`，返回 `user`，前端转到登录页。 | `409 EMAIL_IN_USE` |
+| `POST /api/v1/auth/email/verification` | 向待注册邮箱发送验证码 | `email` | `202`，返回有效期和重发间隔。 | `409 EMAIL_IN_USE`、`429 EMAIL_CODE_RATE_LIMITED`、`503 EMAIL_DELIVERY_UNAVAILABLE` |
+| `POST /api/v1/auth/register` | 注册表单提交 | `email`、`password`、`code` | `201`，邮箱验证通过后写入账号，前端转到登录页。 | `409 EMAIL_IN_USE`、`422 EMAIL_CODE_INVALID` |
 | `POST /api/v1/auth/login` | 登录表单提交 | `email`、`password` | `200`，返回 `user` 并设置会话 Cookie。 | `401 INVALID_CREDENTIALS` |
 | `POST /api/v1/auth/logout` | 登录用户点击退出 | 会话 Cookie | `204`，撤销当前会话并清除 Cookie。 | `401 AUTH_REQUIRED` |
 | `GET /api/v1/auth/session` | 应用恢复登录态，Create 路由判断权限 | 可选会话 Cookie | `200`。有效会话返回 `{authenticated: true, user: User}`，游客、过期或已撤销会话返回 `{authenticated: false, user: null}`。 | — |
@@ -31,13 +32,28 @@
 
 `User` 包含 `id`、`email`、`displayName`、可空的 `username`，供当前用户的登录界面使用。邮箱和密码用于登录，登录成功时保存新会话及最近登录时间。用户名支持 2–24 个文字、数字、下划线或连字符。按 Unicode NFKC 和大小写折叠后的值判断唯一性。Home 和 Play 通过 `displayName` 展示公开作者名。
 
+### GitHub OAuth
+
+| 方法与路径 | 作用 | 权限 |
+| --- | --- | --- |
+| `GET /api/v1/auth/oauth/providers` | 返回已启用的提供方，供登录页与账号页显示入口。 | 公开 |
+| `GET /api/v1/auth/oauth/github/start` | 创建短期授权流程并返回 `302`。 | 公开，须已配置 GitHub |
+| `POST /api/v1/auth/oauth/github/link/start` | 为当前会话创建绑定流程，返回 `authorizationUrl`。 | 登录且同源 |
+| `GET /api/v1/auth/oauth/github/callback` | 消费一次性授权流程，创建会话或绑定，并返回 `303`。 | 校验授权状态与流程 Cookie |
+
+完整的授权流程、错误码和提供方配置见 [登录接口设计](AUTH_API_DESIGN.md)。
+
 ## 4. Home 已发布游戏流
 
 | 方法与路径 | 页面调用 | 输入 | 成功响应 | 权限 |
 | --- | --- | --- | --- | --- |
 | `GET /api/v1/home/games` | Home 首次进入与刷新游戏流 | — | `200`，返回 `{ items: GameCard[] }`，按 `publishedAt` 倒序排列，时间相同按 `gameId` 排序。空结果为 `items: []`。 | 公开 |
+| `GET /api/v1/home/games/{gameId}` | 打开独立详情页 | `gameId` | `200`，返回卡片数据及当前账号的 `liked`、`favorited`。 | 公开，未发布返回 `404` |
+| `GET /api/v1/home/favorites` | 切换「我的收藏」 | 会话 Cookie | `200`，返回当前账号收藏且已发布的游戏卡片。 | 登录 |
+| `PUT /api/v1/home/games/{gameId}/like` | 点赞或取消 | `{ enabled: boolean }` | `204`，可重复设置同一状态。 | 登录，未发布返回 `404` |
+| `PUT /api/v1/home/games/{gameId}/favorite` | 收藏或取消 | `{ enabled: boolean }` | `204`，可重复设置同一状态。 | 登录，未发布返回 `404` |
 
-`GameCard` 包含 `gameId`、`title`、`coverUrl`、`description`、`authorName`、`tags`、`publishedAt`。点击卡片以 `gameId` 进入 Play。
+`GameCard` 包含 `gameId`、`title`、`coverUrl`、`description`、`authorName`、`tags`、`publishedAt`、`likeCount`、`playCount` 及当前账号的 `liked`、`favorited`。游客读取时两个状态均为 `false`。首页卡片、详情和游玩页共用点赞与收藏接口。带账号状态的响应使用 `Cache-Control: private, no-store`。
 
 ## 5. Play 游玩与加载事件
 
@@ -48,14 +64,17 @@
 
 两个接口对游客和登录用户开放。游戏不存在或尚未发布时，Play 查询均返回 `404 GAME_NOT_PUBLISHED`。`PlayGame` 由 `GameCard` 加上 `versionId`、`instructions`、`entryUrl` 组成，前端把 `entryUrl` 加载到隔离 iframe。重新开始直接重载游戏入口。版本切换导致入口失效时，前端重新查询 Play 接口获取当前版本。
 
-`PlayEvent` 包含 `stage`（`resolve`、`download` 或 `initialize`）、`outcome`（`succeeded` 或 `failed`）、可空的 `versionId`，以及失败时的 `errorCode`。前端有应用请求 ID 时可附带 `requestId`。解析游戏信息失败时，按 `gameId` 记录且 `versionId` 可为空。版本存在时服务端校验其归属，限制错误码和提交频率。这些事件只用于排障。
+`PlayEvent` 包含 `stage`（`resolve`、`download` 或 `initialize`）、`outcome`（`succeeded` 或 `failed`）、可空的 `versionId` 和 `attemptId`，以及失败时的 `errorCode`。前端有应用请求 ID 时可附带 `requestId`。解析游戏信息失败时，按 `gameId` 记录且 `versionId` 可为空。版本存在时服务端校验其归属，限制错误码和提交频率。
+
+同源的成功初始化事件附带当前发布版本 ID 和 `attemptId` 时，后端为该游戏计数一次。重复提交同一个 `attemptId`、初始化失败或版本已下线时计数保持原值。
 
 ## 6. Create 创作者操作
 
 | 方法与路径 | 页面调用 | 输入 | 成功响应 | 主要错误 |
 | --- | --- | --- | --- | --- |
-| `POST /api/v1/create/assets/images` | 在创意输入区选中图片后上传 | `multipart/form-data`，单个 `file` | `201`，返回 `assetId`、`contentType`、`width`、`height`。 | `413 IMAGE_TOO_LARGE`、`415 UNSUPPORTED_IMAGE` |
-| `POST /api/v1/create/jobs` | 点击开始生成 | JSON `{ prompt, imageAssetIds, coverAssetId? }`，请求头 `Idempotency-Key` | `202`，返回 `{ jobId, status }`。首次提交为 `pending`。 | `404 RESOURCE_NOT_FOUND`、`409 IDEMPOTENCY_CONFLICT` |
+| `GET /api/v1/create/usage` | 查看资源与今日用量 | 会话 Cookie | `200`，返回 `dailyJobs`、`storageBytes`、`resetsAt` 和 `modelUsage`。 | `401 AUTH_REQUIRED` |
+| `POST /api/v1/create/assets/images` | 在创意输入区选中图片后上传 | `multipart/form-data`，单个 `file` | `201`，返回 `assetId`、`contentType`、`width`、`height`。 | `409 STORAGE_QUOTA_EXCEEDED`、`413 IMAGE_TOO_LARGE`、`415 UNSUPPORTED_IMAGE` |
+| `POST /api/v1/create/jobs` | 点击开始生成 | JSON `{ prompt, imageAssetIds, coverAssetId? }`，请求头 `Idempotency-Key` | `202`，返回 `{ jobId, status }`。首次提交为 `pending`。 | `404 RESOURCE_NOT_FOUND`、`409 IDEMPOTENCY_CONFLICT`、`429 JOB_QUOTA_EXCEEDED` |
 | `GET /api/v1/create/jobs/{jobId}` | 创建任务后轮询或刷新页面后恢复进度 | `jobId` | `200`，返回 `JobSnapshot`，涵盖审核、生成、跳过、返工和结果。 | `404 RESOURCE_NOT_FOUND` |
 | `GET /api/v1/create/games` | 打开 Create 或刷新「我的作品」 | 会话 Cookie | `200`，返回当前创作者的 `{ items: CreatorGame[] }`，按创建时间倒序。 | `401 AUTH_REQUIRED` |
 | `POST /api/v1/create/games/{gameId}/versions/{versionId}/preview` | 点击试玩或更新失效的预览地址 | `gameId`、`versionId` | `200`，返回 `{ entryUrl, expiresAt, instructions }`。前端先展示该版本的玩法提示，再加载预览入口。 | `404 RESOURCE_NOT_FOUND`、`409 VERSION_NOT_READY` |
@@ -76,7 +95,8 @@
 | `jobId` | 任务 ID。Create 路由保存为 `/create?jobId=…`，刷新后用于恢复。 |
 | `status` | `pending`、`running`、`succeeded`、`failed` 或 `rejected`。只有输入审核命中红线时进入 `rejected`。试玩检验和返工期间为 `running`。 |
 | `currentStage` | `queued`、`input_review`、`planning`、`assets`、`development`、`quality_review`、`rework`、`upload` 或 `completed`。`quality_review` 包括试玩、生成内容检查和创作者要求核对。 |
-| `events` | 按 `seq` 升序返回关键步骤。字段包括 `seq`、可空的 `agentName`、`stage`、`outcome`、`message`、`occurredAt` 和 `reworkRound`。`outcome` 为 `started`、`succeeded`、`failed`、`skipped` 或 `rejected`。资源子步骤可用 `art`、`music`、`sound_effects` 和 `animation` 表示。 |
+| `events` | 按 `seq` 升序返回关键步骤。字段包括 `seq`、可空的 `agentName`、`stage`、`outcome`、`message`、`occurredAt`、`reworkRound`、`durationMs` 和 `errorCode`，用于按 Agent 筛选并展示耗时和错误。 |
+| `modelUsage` | 模型请求数 `calls`、返回完整 token 用量的次数 `reportedCalls`、计价次数 `pricedCalls`、已知的输入输出 token，以及按币种汇总的 `estimatedCosts`。金额使用十进制字符串。 |
 | `result` | 成功时返回 `{ gameId, versionId }`，其余状态为 `null`。 |
 | `failure` | `failed` 或 `rejected` 时返回 `{ code, message, stage }`，其余状态为 `null`。 |
 

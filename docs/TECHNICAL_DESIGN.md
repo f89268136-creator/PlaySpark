@@ -2,6 +2,8 @@
 
 设计目标是在两天内跑通邮箱登录、图片辅助生成、试玩、发布和远端游玩。P0 交付结构化日志和维护者排障能力。P1 依次优先推进 Home 游戏功能、详细 Agent 执行日志和第三方登录，视频上传与其余加分项按需安排。维护者后台属于 P2。依据为 [PRD.md](PRD.md) 和 [rule.md](rule.md)。
 
+当前实现的架构、数据流与验收状态见 [PlaySpark P0 系统设计](SYSTEM_DESIGN.md)。
+
 ## 1. 技术选型与取舍
 
 | 层 | 选型 | 取舍 |
@@ -45,7 +47,7 @@ FastAPI 从 Pydantic 模型生成 `/openapi.json`，前端生成 TypeScript 类�
 
 接口契约、授权时序、账号绑定和验收场景见 [PlaySpark 登录接口设计](AUTH_API_DESIGN.md)。
 
-P0 设计两个提供方，P1 实接其中一个。FastAPI 提供 `/api/v1/auth/oauth/{provider}/start` 和 `/api/v1/auth/oauth/{provider}/callback`。服务端用一次性的 `state` 关联短时认证流程 Cookie、允许的返回路径与过期时间，绑定已有账号时同时关联其登录会话。使用提供方支持的 PKCE。回调在后端交换授权码，完成后签发应用自己的会话。
+P1 实现 GitHub 授权登录和绑定，Google 保留设计。FastAPI 使用已配置的提供方处理授权与回调。服务端用一次性的 `state` 关联短时认证流程 Cookie、允许的返回路径与过期时间，绑定已有账号时同时关联其登录会话。GitHub 授权使用 S256 PKCE，回调在后端交换授权码，并在登录成功后签发应用自己的会话。
 
 | 提供方 | 身份与绑定 |
 | --- | --- |
@@ -127,7 +129,9 @@ flowchart TD
 
 ## 7. 观测与排障
 
-API、Worker、网关向标准输出写入结构化日志。通用字段为时间、服务、事件和结果。请求记录 `requestId`，生成步骤记录 `jobId`、`agentName`、`stage` 和耗时，发布与加载记录 `gameId` 和 `versionId`。Worker 同步写入经过筛选的 `job_events`，供 Create 展示。日志使用输入输出摘要、对象引用和错误码，避免写入令牌、预览签名和原始上传内容。
+前端入口和 API 请求日志记录时间、服务、事件、HTTP 状态和耗时。通过响应的 `X-Request-ID` 关联请求，Play 用同一个 ID 关联浏览器游玩结果。Agent 步骤记录 `jobId`、`agentName`、`stage` 和耗时，发布与加载记录 `gameId` 和 `versionId`。Worker 同步持久化经过筛选的 `job_events`，供创意工坊展示。前端入口记录路由类别，API 记录路由模板。查询参数、请求头、响应头、创意正文及预览签名均省略。
+
+本地预览生成滚动文件 `logs/frontend.log` 和 `logs/backend.log`。Docker 通过 Caddy 记录前端入口访问，通过应用进程输出 API、Worker 和网关日志，由 Docker 的 `local` 日志驱动保留和轮转。应用日志默认显示中文事件和结构化字段，可选逐行 JSON。
 
 | 现象 | 排障步骤 |
 | --- | --- |

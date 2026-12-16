@@ -1,23 +1,28 @@
-import { useQuery } from '@tanstack/react-query';
-import { useEffect, useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { api, json } from '../../api/client';
+import { ApiError, api, apiWithRequestId, json } from '../../api/client';
 import type { PlayGame } from '../../api/client';
+import { GameReactions } from '../home/GameReactions';
 import { GameFrame } from './GameFrame';
 
-export function Play() {
+export function Play({ viewerId }: { viewerId?: string }) {
   const { gameId } = useParams();
-  return <GameView key={gameId} gameId={gameId!} />;
+  return <GameView key={gameId} gameId={gameId!} viewerId={viewerId} />;
 }
 
-function GameView({ gameId }: { gameId: string }) {
+function GameView({ gameId, viewerId }: { gameId: string; viewerId?: string }) {
+  const queryClient = useQueryClient();
   const [attempt, setAttempt] = useState(0);
   const [status, setStatus] = useState<'idle' | 'loading' | 'succeeded' | 'failed'>('idle');
-  const query = useQuery({ queryKey: ['play', gameId], queryFn: () => api<PlayGame>(`/play/games/${gameId}`) });
-  const game = query.data;
+  const query = useQuery({ queryKey: ['play', gameId, viewerId], queryFn: () => apiWithRequestId<PlayGame>(`/play/games/${gameId}`) });
+  const game = query.data?.data;
+  const requestId = query.data?.requestId;
+  const attemptId = useMemo(() => globalThis.crypto?.randomUUID?.(), [attempt, game?.versionId]);
   useEffect(() => {
     if (query.error) api(`/play/games/${gameId}/events`, json('POST', {
       stage: 'resolve', outcome: 'failed', errorCode: 'RESOLVE_FAILED',
+      requestId: query.error instanceof ApiError ? query.error.requestId : undefined,
     })).catch(() => undefined);
   }, [gameId, query.error]);
 
@@ -28,20 +33,34 @@ function GameView({ gameId }: { gameId: string }) {
   }
 
   return <section className="page play-page">
-    <Link className="back" to="/">← 所有游戏</Link>
+    <Link className="back" to="/"><span aria-hidden="true">←</span> 所有游戏</Link>
     {query.isPending && <p role="status">正在读取游戏…</p>}
     {query.isError && <p role="alert">{query.error.message} <button className="quiet" onClick={restart}>重试</button></p>}
     {game && <>
-      <div className="section-heading"><div><h1>{game.title}</h1><p>{game.authorName}</p></div>
-        <button className="button secondary" onClick={restart}>重新开始</button></div>
+      <div className="section-heading">
+        <div><h1>{game.title}</h1><p>{game.authorName}</p></div>
+        <div className="play-controls">
+          <GameReactions game={game} viewerId={viewerId} />
+          <button type="button" className="button secondary restart-button" onClick={restart}>
+            <span className="play-control-icon restart-triangle" aria-hidden="true">▶</span>
+            重新开始
+          </button>
+        </div>
+      </div>
       <div className="play-screen">
         <GameFrame key={`${game.versionId}:${attempt}`} src={game.entryUrl} title={game.title}
           instructions={game.instructions} onStart={() => setStatus('loading')} onResult={(outcome) => {
           setStatus(outcome);
           api(`/play/games/${gameId}/events`, json('POST', {
             versionId: game.versionId, stage: 'initialize', outcome,
+            requestId, attemptId: attemptId ?? requestId,
             ...(outcome === 'failed' ? { errorCode: 'GAME_LOAD_FAILED' } : {}),
-          })).catch(() => undefined);
+          })).then(() => {
+            if (outcome === 'succeeded') {
+              void queryClient.invalidateQueries({ queryKey: ['feed'] });
+              void queryClient.invalidateQueries({ queryKey: ['game-details', gameId] });
+            }
+          }).catch(() => undefined);
         }} />
       </div>
       {status === 'loading' && <p role="status">正在启动游戏…</p>}
