@@ -2,7 +2,7 @@
 
 | 项目 | 实际结果 |
 | --- | --- |
-| Compose 配置 | Docker Compose v2.40.3 执行 `config --quiet` 通过。当前环境缺 Docker Engine，容器启动待联调。 |
+| Compose 配置 | Docker Compose v2.40.3 执行 `config --quiet` 通过。Ubuntu ECS 的实际启动证据见下文。 |
 | 数据库 | 在独立 PostgreSQL 16 测试库执行 `alembic upgrade head` 和 `alembic check`，迁移成功且模型无未同步变更。 |
 | 前端 | 从 FastAPI 的 OpenAPI 生成 TypeScript 类型，执行 `npm run build`，类型检查和 Vite 构建通过。 |
 | 模块测试 | 检查已定义的 12 条应用接口、会话和游客访问、任务归属与幂等、Worker 租约超时、私有预览与发布、输入拒绝、可选节点跳过和两轮返工上限。 |
@@ -116,8 +116,12 @@
 - 前端构建及 61 项测试通过。使用模拟邮件投递验证了注册、验证码与地址绑定、过期、重发间隔、尝试上限及一次性消费。已有账号和验证后的新账号均能直接用邮箱和密码登录。
 - 本地预览已升级到数据库版本 `0008`。Edge 验证了注册页的验证码输入和登录页的邮箱密码表单。当前环境尚未配置 SMTP，真实邮件投递待配置后验证。
 
+## 2026-12-16 ECS 交付验收
+
+- Ubuntu ECS 已启动 Compose 服务。PostgreSQL 显示 `healthy`，首页和 OpenAPI 返回 HTTP 200。 [部署截图](deployment-verification.png)
+- ECS PostgreSQL 查询返回《贪吃蛇》《回声接力》《轨道拾星》三条发布记录。《贪吃蛇》标记为 `generated`、`succeeded`。Worker 日志显示 Qwen3.8 Flash 的调用用量。 [数据库证据](delivery-db.png) · [Worker 日志](delivery-worker.png)
+- 部署包对应提交 `60d34d8`。本地前端生产构建和 Compose 配置检查通过，后端 59 项通过、2 项跳过。ECS 录屏未显示部署包 SHA，最终提交的干净环境复验仍待补充。
+
 ## 待联调
 
-- 通过 Docker Engine 验证从干净环境构建并启动 Compose 服务。
-- 用指定模型验证图文输入、结构化回复、内容判断和生成质量，并通过真实 Create 路径发布第三个游戏。
-- 录制最终演示并保存可提交的脱敏证据。
+- 用最终提交在干净 Docker 环境复验一键部署，并记录版本标识。
