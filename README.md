@@ -36,20 +36,15 @@ Compose 启动 PostgreSQL、API、Worker、游戏资源网关和 Caddy，自动�
 
 ## 本地预览（无需 Docker）
 
-启动前将 `DATABASE_URL` 指向要使用的 PostgreSQL 数据库，并配置上述 OSS 和模型变量。预览从项目根目录的 `.env` 加载配置，已设置的环境变量优先。API、Worker 和资源网关共用 `OSS_ACCESS_KEY_ID`、`OSS_ACCESS_KEY_SECRET` 和可选的 `OSS_SECURITY_TOKEN`。
+在 Windows 上，从仓库根目录用 PowerShell 运行以下命令。
 
 ```powershell
-cd frontend
-npm ci
-npm run build
-cd ../backend
-uv sync
-# 使用 Playwright 自带的 Chromium，或设置 INSPECTION_BROWSER_EXECUTABLE 指向已安装的浏览器
-uv run playwright install chromium
-uv run python -m scripts.preview
+.\preview.ps1
 ```
 
-启动时自动执行数据库迁移，并在缺少示例游戏时导入。打开 [本地预览](http://127.0.0.1:4173) 即可游玩或登录创作。重启后从同一个 PostgreSQL 数据库和 OSS Bucket 读取原有数据。
+脚本按需安装项目依赖并构建前端。服务就绪后打开 [本地预览](http://127.0.0.1:4173/)。预览已经运行时直接打开页面。后台启动可用 `.\preview.ps1 -NoBrowser`。
+
+首次配置时，将 `DATABASE_URL` 指向预览用的 PostgreSQL 数据库，并配置上述 OSS 和模型变量。预览从项目根目录的 `.env` 加载配置，环境变量优先。脚本也能沿用此前在本机保存的预览数据库和 schema。启动时自动执行数据库迁移，并在缺少示例游戏时导入。启动日志位于 `logs/preview-*.stderr.log`。
 
 ## 服务日志
 
